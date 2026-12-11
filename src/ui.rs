@@ -154,6 +154,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             T_CLEAN if app.cv.sub == BROWSE => {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  v treemap  [ ] view  s sort  o Finder  ? help"
             }
+            T_CLEAN if app.cv.searching => " type to search  Enter done  Esc clear",
+            T_CLEAN if app.cv.sub == HISTORY => {
+                " u/Enter put back  o show in Finder  r refresh  / search  <-/-> view  ? help"
+            }
             T_CLEAN if app.cv.sub == DUPES => {
                 " r re-scan  Esc stop  Space select  a all extra copies  K keep this copy  d clean  o Finder  <-/-> view  ? help"
             }
@@ -161,7 +165,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 " Enter uninstall  L leftovers of removed apps  Space select  d clean  <-/-> view  s sort  o Finder  ? help"
             }
             T_CLEAN => {
-                " Space select  a all SAFE  d clean  Enter open  <-/-> view  f filter  s sort  o Finder  T empty Trash  ? help"
+                " Space select  a all SAFE  d clean  Enter open  <-/-> view  / search  f filter  s sort  o Finder  T empty Trash  ? help"
             }
             T_PROC => {
                 " c/m/p/n sort  / filter  u mine  x quit proc  K force kill  o reveal  ? help"
@@ -1013,6 +1017,121 @@ fn draw_treemap(
     }
 }
 
+/// Local "YYYY-MM-DD HH:MM" for history rows.
+fn local_time(secs: u64) -> String {
+    let local = secs as i64 + crate::util::local_offset_secs();
+    let (y, m, d) = crate::util::civil_from_days(local.div_euclid(86400));
+    let t = local.rem_euclid(86400);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        t / 3600,
+        t % 3600 / 60
+    )
+}
+
+fn draw_history(f: &mut Frame, app: &mut App, list_a: Rect, det_a: Rect) {
+    use crate::history::Status;
+    let p = theme::p();
+    let vis = app.history_visible();
+    let keys: Vec<String> = vis
+        .iter()
+        .map(|(e, _)| format!("{}:{}", e.time, e.path))
+        .collect();
+    app.page = list_a.height.saturating_sub(3) as usize;
+    let cur = app.cv.pos[HISTORY].sync(&keys);
+    let rows: Vec<Row> = vis
+        .iter()
+        .map(|(e, st)| {
+            let ss = match st {
+                Status::InTrash => Style::new().fg(p.ok),
+                Status::Back => Style::new().fg(p.accent),
+                _ => Style::new().fg(p.muted),
+            };
+            Row::new(vec![
+                Line::from(Span::styled(local_time(e.time), Style::new().fg(p.muted))),
+                Line::from(format!("{:>10}", hsize_kb(Some(e.kb)))),
+                Line::from(Span::styled(st.as_str(), ss)),
+                Line::from(app.ctx.tilde(&e.path)),
+                Line::from(Span::styled(e.source.clone(), Style::new().fg(p.muted))),
+            ])
+        })
+        .collect();
+    let total: u64 = vis.iter().map(|(e, _)| e.kb).sum();
+    let in_trash = vis.iter().filter(|(_, s)| *s == Status::InTrash).count();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(10),
+            Constraint::Length(13),
+            Constraint::Fill(1),
+            Constraint::Length(22),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            "WHEN",
+            "      SIZE",
+            "STATUS",
+            "ORIGINAL PATH",
+            "FROM",
+        ])
+        .style(theme::header()),
+    )
+    .block(panel().title(format!(
+        " History: {} item(s), {} - {} still in the Trash ",
+        vis.len(),
+        hsize_kb(Some(total)),
+        in_trash
+    )))
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
+    f.render_stateful_widget(table, list_a, &mut app.cv.pos[HISTORY].state);
+    if vis.is_empty() {
+        f.render_widget(
+            Paragraph::new(if app.cv.search.is_empty() {
+                "(nothing moved to the Trash by mac-doctor yet)"
+            } else {
+                "(no match - Esc clears the search)"
+            })
+            .style(Style::new().fg(p.muted)),
+            Rect {
+                x: list_a.x + 4,
+                y: list_a.y + 3,
+                width: list_a.width.saturating_sub(8),
+                height: 1,
+            },
+        );
+    }
+    let det = match cur.map(|i| &vis[i]) {
+        Some((e, st)) => vec![
+            Line::from(Span::styled(
+                format!("Path: {}", app.ctx.tilde(&e.path)),
+                Style::new().fg(p.muted),
+            )),
+            Line::from(match st {
+                Status::InTrash => format!(
+                    "In the Trash as \"{}\" - u puts it back.",
+                    e.trash.as_deref().unwrap_or("?")
+                ),
+                Status::Back => "It is back at its original path.".to_string(),
+                Status::Summary => {
+                    "A folder's contents: put items back from the Trash in Finder (o).".to_string()
+                }
+                Status::Unknown => {
+                    "Not found by name: u looks for it through Finder; o opens the Trash."
+                        .to_string()
+                }
+            }),
+        ],
+        None => vec![],
+    };
+    f.render_widget(Paragraph::new(det), det_a);
+}
+
 fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     let [subs_a, list_a, det_a] = Layout::vertical([
         Constraint::Length(1),
@@ -1051,7 +1170,21 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
         format!("  {}", status),
         Style::new().fg(theme::p().accent),
     ));
+    if app.cv.searching || !app.cv.search.is_empty() {
+        spans.push(Span::styled(
+            format!(
+                "   / {}{}",
+                app.cv.search,
+                if app.cv.searching { "_" } else { "" }
+            ),
+            theme::header(),
+        ));
+    }
     f.render_widget(Line::from(spans), subs_a);
+    if app.cv.sub == HISTORY {
+        draw_history(f, app, list_a, det_a);
+        return;
+    }
 
     let vis = app.clean_visible();
     let keys: Vec<String> = vis.iter().map(|i| i.path.clone()).collect();

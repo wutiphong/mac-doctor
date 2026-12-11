@@ -107,6 +107,13 @@ so a fake HOME never sends files to the real user's Trash.
 - `security.rs` - health checks "XProtect definitions" (`xprotect version`, WARN > 60 days) and
   "Suspicious launch items" (adware name list, program in /tmp or /Users/Shared or a hidden
   folder, unsigned per `codesign -v`). Points to Startup; never removes anything itself.
+- `history.rs` - Cleaner > History: every trash by the app (Clean, Uninstall, Duplicates, Remove
+  agent, daily check off) appended to `~/Library/Application Support/mac-doctor/history.tsv`
+  (`history::trash` wraps `move_to_trash`; a folder's contents = one summary line). ~/.Trash
+  can't be listed without Full Disk Access but known names can be stat'ed/renamed: the plain
+  name is recorded only if it wasn't taken before; a clash (`name HH-MM-SS-mmm.ext`) is found via
+  Finder at put-back time. `u` puts back (never replaces an existing path).
+- Cleaner `/` search: words (any case) over label + path in every view; `App::matches`.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--check` (`check_and_notify`, osascript notification with the text as argv). Task
   "Daily check notification" is handled by the app: writes/loads or unloads/trashes

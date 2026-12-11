@@ -12,6 +12,7 @@ use crate::btm::{self, BtmItem};
 use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
 use crate::dupes;
 use crate::ext::{self, ExtItem};
+use crate::history;
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
 use crate::metrics::{self, Metrics, ProcInfo};
@@ -38,18 +39,20 @@ pub const T_START: usize = 3;
 pub const T_MAINT: usize = 4;
 pub const T_NET: usize = 5;
 
-pub const SUBS: [&str; 7] = [
+pub const SUBS: [&str; 8] = [
     "Candidates",
     "Projects",
     "Large files",
     "Downloads",
     "Apps",
     "Duplicates",
+    "History",
     "Browse",
 ];
 pub const APPS: usize = 4;
 pub const DUPES: usize = 5;
-pub const BROWSE: usize = 6;
+pub const HISTORY: usize = 6;
+pub const BROWSE: usize = 7;
 pub const FILTERS: [Option<Level>; 4] = [
     None,
     Some(Level::Safe),
@@ -181,7 +184,13 @@ impl Drop for BrowseLevel {
 
 pub struct CleanerView {
     pub sub: usize,
-    pub pos: [Pos; 6],
+    pub pos: [Pos; 7],
+    /// what mac-doctor moved to the Trash (newest first) with its status, reloaded when stale
+    pub history: Vec<(history::Entry, history::Status)>,
+    pub history_stale: bool,
+    /// `/` text filter for every Cleaner view; `searching` while typing it
+    pub search: String,
+    pub searching: bool,
     pub dup: Arc<Mutex<dupes::State>>,
     pub dup_busy: Arc<AtomicBool>,
     pub dup_cancel: Arc<AtomicBool>,
@@ -285,6 +294,8 @@ pub enum Action {
     /// Not confirmed actions: slow lookups run after a "Working..." frame.
     Uninstall(String),
     Orphans,
+    /// put a history entry back from the Trash
+    Restore(history::Entry),
     /// confirmed opt-in: fetch these apps' Sparkle feeds
     CheckSparkle(Vec<(String, String, String, String)>),
     /// write the daily-check LaunchAgent for this executable and load it
@@ -400,6 +411,10 @@ impl App {
                 dup_enter: None,
                 dup_user_stop: false,
                 treemap: false,
+                history: Vec::new(),
+                history_stale: true,
+                search: String::new(),
+                searching: false,
             },
             pv: ProcView {
                 sort: ProcSort::Cpu,
@@ -542,6 +557,133 @@ impl App {
 
     // ------------------------------------------------------------ cleaner data
 
+    /// `/` filter: every word of the search appears in the label or path (any case).
+    pub fn matches(&self, label: &str, path: &str) -> bool {
+        if self.cv.search.is_empty() {
+            return true;
+        }
+        let hay = format!("{} {}", label, path).to_lowercase();
+        self.cv
+            .search
+            .to_lowercase()
+            .split_whitespace()
+            .all(|w| hay.contains(w))
+    }
+
+    pub fn history_visible(&self) -> Vec<(history::Entry, history::Status)> {
+        self.cv
+            .history
+            .iter()
+            .filter(|(e, _)| self.matches(&e.source, &e.path))
+            .cloned()
+            .collect()
+    }
+
+    fn refresh_history(&mut self) {
+        let ctx = self.ctx;
+        self.cv.history = history::load(ctx)
+            .into_iter()
+            .map(|e| {
+                let st = history::status(ctx, &e);
+                (e, st)
+            })
+            .collect();
+        self.cv.history_stale = false;
+    }
+
+    fn key_search(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Enter => self.cv.searching = false,
+            KeyCode::Esc => {
+                self.cv.searching = false;
+                self.cv.search.clear();
+            }
+            KeyCode::Backspace => {
+                self.cv.search.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cv.search.clear()
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cv.search.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    fn key_history(&mut self, k: KeyEvent) {
+        let vis = self.history_visible();
+        let keys: Vec<String> = vis
+            .iter()
+            .map(|(e, _)| format!("{}:{}", e.time, e.path))
+            .collect();
+        let cur_idx = self.cv.pos[HISTORY].sync_for_key(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.cv.pos[HISTORY].set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('r') => {
+                self.refresh_history();
+                self.flash("History refreshed.");
+            }
+            KeyCode::Char('o') => {
+                let Some((e, st)) = cur else { return };
+                let target = match st {
+                    history::Status::InTrash => history::locate(self.ctx, &e, false),
+                    history::Status::Back => Some(e.path.clone()),
+                    _ => None,
+                };
+                match target {
+                    Some(t) => {
+                        let _ = std::process::Command::new("open")
+                            .arg("-R")
+                            .arg(&t)
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    None => {
+                        let _ = std::process::Command::new("open")
+                            .arg(&self.ctx.trash)
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Enter => {
+                let Some((e, st)) = cur else { return };
+                match st {
+                    history::Status::Summary => {
+                        self.flash("That was a folder's contents: put items back from the Trash in Finder (o).");
+                        return;
+                    }
+                    history::Status::Back => {
+                        self.flash("It is already back in place.");
+                        return;
+                    }
+                    _ => {}
+                }
+                let from = match (&e.trash, st) {
+                    (Some(t), history::Status::InTrash) => format!("   from the Trash: {}", t),
+                    _ => "   looking for it in the Trash through Finder (its name there is not known)".into(),
+                };
+                self.confirm(
+                    "Put back from the Trash?",
+                    vec![
+                        format!("Move it back to {}", self.ctx.tilde(&e.path)),
+                        from,
+                        String::new(),
+                        "Nothing is replaced: if something is at that path now, it is not moved."
+                            .into(),
+                    ],
+                    Action::Restore(e),
+                );
+            }
+            _ => {}
+        }
+    }
+
     pub fn clean_visible(&self) -> Vec<Arc<Item>> {
         if self.cv.sub == DUPES {
             // group order (most wasted first), kept copy first in each group: no sorting
@@ -553,7 +695,11 @@ impl App {
                 .unwrap()
                 .items
                 .iter()
-                .filter(|it| !it.gone() && lvl.is_none_or(|l| it.level() == l))
+                .filter(|it| {
+                    !it.gone()
+                        && lvl.is_none_or(|l| it.level() == l)
+                        && self.matches(&it.label, &it.path)
+                })
                 .cloned()
                 .collect();
         }
@@ -567,7 +713,15 @@ impl App {
                 0,
             )
         } else {
-            let list = self.scanner.lists()[self.cv.sub].lock().unwrap().clone();
+            // History has its own list (history_visible); only scanner views index lists()
+            let Some(list) = self
+                .scanner
+                .lists()
+                .get(self.cv.sub)
+                .map(|l| l.lock().unwrap().clone())
+            else {
+                return Vec::new();
+            };
             let minkb = match self.cv.sub {
                 0 => self.args.min_mb * 1024,
                 1 => 10 * 1024,
@@ -582,6 +736,7 @@ impl App {
                 !it.gone()
                     && it.kb().is_none_or(|k| k >= minkb)
                     && lvl.is_none_or(|l| it.level() == l)
+                    && self.matches(&it.label, &it.path)
             })
             .collect();
         // Sizes and levels are atomics that scanner threads update during the sort; a key that
@@ -886,6 +1041,10 @@ impl App {
             }
             Modal::None => {}
         }
+        if self.cv.searching && self.tab == T_CLEAN {
+            self.key_search(k);
+            return;
+        }
         if self.pv.editing && self.tab == T_PROC {
             match k.code {
                 KeyCode::Enter | KeyCode::Esc => self.pv.editing = false,
@@ -931,6 +1090,25 @@ impl App {
     }
 
     fn key_clean(&mut self, k: KeyEvent) {
+        let view_key = matches!(
+            k.code,
+            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Left | KeyCode::Right
+        );
+        match k.code {
+            KeyCode::Char('/') => {
+                self.cv.searching = true;
+                return;
+            }
+            KeyCode::Esc if !self.cv.search.is_empty() => {
+                self.cv.search.clear();
+                return;
+            }
+            _ if self.cv.sub == HISTORY && !view_key && k.code != KeyCode::Char('b') => {
+                self.key_history(k);
+                return;
+            }
+            _ => {}
+        }
         let vis = self.clean_visible();
         let keys: Vec<String> = vis.iter().map(|i| i.path.clone()).collect();
         if self.cv.sub == BROWSE && self.cv.stack.is_empty() {
@@ -1973,6 +2151,8 @@ impl App {
                 "    Desktop, Movies, Music, Pictures. Esc or leaving the view stops it; r scans again.",
                 "    a  select every extra copy   K  keep this copy instead (one per group is always kept)",
                 "  Browse: v  treemap / list",
+                "  History: what mac-doctor moved to the Trash.  u/Enter  put back (asks first)  o  show in Finder",
+                "  /  search in any view (words, any case)   Esc  clear the search",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
                 "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
                 "",
@@ -2031,6 +2211,46 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
+    /// History's FROM column: the item's name, or the view it came from when the name is
+    /// just its path (duplicates, uninstall leftovers, Browse entries).
+    fn source_of(&self, it: &Item) -> String {
+        if !it.label.starts_with('~') && !it.label.starts_with('/') && !it.label.contains('/') {
+            return it.label.clone();
+        }
+        if self
+            .cv
+            .dup
+            .lock()
+            .unwrap()
+            .group_of_path(&it.path)
+            .is_some()
+        {
+            return "Duplicates".into();
+        }
+        if self.cv.sub == BROWSE
+            && let Some(t) = self.cv.stack.last().and_then(|b| b.title.clone())
+        {
+            return t;
+        }
+        SUBS.get(self.cv.sub).unwrap_or(&"Cleaner").to_string()
+    }
+
+    /// Move one file to the Trash and log it in the history.
+    fn trash_one(&mut self, path: &str, source: &str) -> Vec<String> {
+        let kb = std::fs::symlink_metadata(path)
+            .map(|m| m.len() / 1024)
+            .unwrap_or(0);
+        let logged = [(path.to_string(), (kb, source.to_string()))].into();
+        self.cv.history_stale = true;
+        history::trash(
+            self.ctx,
+            &[path.to_string()],
+            safety::trash_mode(),
+            &logged,
+            vec![],
+        )
+    }
+
     /// Runs an approved action (called by the main loop after a "Working..." frame).
     pub fn execute(&mut self, action: Action) {
         match action {
@@ -2039,11 +2259,33 @@ impl App {
                 let tkb = plan.trash_kb(); // before re-measuring resets sizes
                 if !plan.trash.is_empty() {
                     let paths = plan.trash_paths(self.ctx, &mut errors);
-                    errors.extend(safety::move_to_trash(
+                    // History: one line per item; a folder's contents as one summary line
+                    let now = util::now_secs();
+                    let mut logged = std::collections::HashMap::new();
+                    let mut summaries = Vec::new();
+                    for (it, m) in &plan.trash {
+                        let kb = it.kb().unwrap_or(0);
+                        let source = self.source_of(it);
+                        if *m == Eff::Contents {
+                            summaries.push(history::Entry {
+                                time: now,
+                                path: format!("{}/*", it.path.trim_end_matches('/')),
+                                kb,
+                                source,
+                                trash: None,
+                            });
+                        } else {
+                            logged.insert(it.path.clone(), (kb, source));
+                        }
+                    }
+                    errors.extend(history::trash(
                         self.ctx,
                         &paths,
                         safety::trash_mode(),
+                        &logged,
+                        summaries,
                     ));
+                    self.cv.history_stale = true;
                     // one pass for the whole plan: hide what is gone, re-measure each
                     // affected folder (and the Trash) once
                     let removed: Vec<String> =
@@ -2233,11 +2475,7 @@ impl App {
                     "bootout".into(),
                     format!("gui/{}/{}", self.uid, maint::CHECK_LABEL),
                 ]);
-                let errs = safety::move_to_trash(
-                    self.ctx,
-                    std::slice::from_ref(&plist),
-                    safety::trash_mode(),
-                );
+                let errs = self.trash_one(&plist, "daily check agent");
                 self.flash(match errs.first() {
                     None => "Daily check off (its plist is in the Trash).".to_string(),
                     Some(e) => format!("Could not remove it: {}", e),
@@ -2250,6 +2488,21 @@ impl App {
                 let n = apps.len();
                 updates::check_sparkle(self.mv.upd.clone(), apps);
                 self.flash(format!("Checking {} app feed(s)...", n));
+            }
+            Action::Restore(e) => {
+                match history::restore(self.ctx, &e, true) {
+                    Ok(msg) => {
+                        for it in self.all_items() {
+                            if it.path == e.path {
+                                it.set_gone(false);
+                            }
+                        }
+                        self.after_change(&self.ctx.trash.clone(), false);
+                        self.flash(msg);
+                    }
+                    Err(err) => self.flash(format!("Not put back: {}", err)),
+                }
+                self.refresh_history();
             }
             Action::Orphans => {
                 let installed = uninstall::installed_ids(self.ctx);
@@ -2265,11 +2518,7 @@ impl App {
             Action::RemoveAgent(it) => {
                 let target = format!("gui/{}/{}", self.uid, it.label);
                 let _ = util::output_all(&["launchctl".into(), "bootout".into(), target]);
-                let errs = safety::move_to_trash(
-                    self.ctx,
-                    std::slice::from_ref(&it.plist),
-                    safety::trash_mode(),
-                );
+                let errs = self.trash_one(&it.plist, &it.label);
                 if errs.is_empty() {
                     self.flash(format!("Removed {} (plist is in the Trash).", it.label));
                 } else {
@@ -2327,6 +2576,9 @@ impl App {
     /// Called every loop turn: finishes an in-app run once its commands are done.
     pub fn tick(&mut self) {
         self.tick_dupes();
+        if self.tab == T_CLEAN && self.cv.sub == HISTORY && self.cv.history_stale {
+            self.refresh_history();
+        }
         let finished = match &mut self.modal {
             Modal::Run(rv) if rv.then.is_some() && rv.job.is_done() => {
                 let st = rv.job.lock();

@@ -224,7 +224,7 @@ pub fn timestamp() -> String {
     )
 }
 
-fn local_offset_secs() -> i64 {
+pub fn local_offset_secs() -> i64 {
     unsafe {
         let t: libc::time_t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();

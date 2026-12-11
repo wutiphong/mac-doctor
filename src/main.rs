@@ -4,6 +4,7 @@ mod cleaner;
 mod dupes;
 mod events;
 mod ext;
+mod history;
 mod maint;
 mod managed;
 mod metrics;
