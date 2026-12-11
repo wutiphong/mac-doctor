@@ -94,6 +94,24 @@ const MANAGED_WORDS: &[&str] = &[
     "osquery",
     "kolide",
     "wazuh",
+    // vendors whose bundle ids are in MANAGED_PREFIXES but whose names/paths differ
+    "bitdefender",
+    "paloaltonetworks",
+    "cortex xdr",
+    "elastic endpoint",
+    "elastic-endpoint",
+    "huntress",
+    "okta verify",
+    "addigy",
+    "beyondtrust",
+    "manageengine",
+    "bromium",
+    "hp wolf",
+    "trendmicro",
+    "secureclient",
+    "mdmclient",
+    "microsoft/dlp",
+    "microsoft/defender",
 ];
 
 /// Bundle id or launchd label.
@@ -108,6 +126,50 @@ pub fn is_managed_name(name: &str) -> bool {
     MANAGED_WORDS.iter().any(|w| l.contains(w))
 }
 
+/// CFBundleIdentifier of an .app bundle.
+pub fn bundle_id(app: &str) -> Option<String> {
+    let v = plist::Value::from_file(format!("{}/Contents/Info.plist", app)).ok()?;
+    v.as_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()
+        .map(String::from)
+}
+
+/// `Label` of a launchd plist.
+fn plist_label(path: &str) -> Option<String> {
+    let v = plist::Value::from_file(path).ok()?;
+    v.as_dictionary()?
+        .get("Label")?
+        .as_string()
+        .map(String::from)
+}
+
+/// A file or folder that belongs to managed software: any path component names a managed
+/// vendor or bundle id, the enclosing .app has a managed bundle id, or (for a .plist) its
+/// launchd Label is managed. Used before anything is trashed or signalled.
+pub fn is_managed_path(path: &str) -> bool {
+    if is_managed_name(path) {
+        return true;
+    }
+    let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    if comps.iter().any(|c| is_managed_id(c)) {
+        return true;
+    }
+    // innermost enclosing .app bundle (the path itself or an ancestor)
+    if let Some(i) = comps.iter().rposition(|c| c.ends_with(".app")) {
+        let app = format!("/{}", comps[..=i].join("/"));
+        if bundle_id(&app).is_some_and(|b| is_managed_id(&b)) {
+            return true;
+        }
+    }
+    path.ends_with(".plist") && plist_label(path).is_some_and(|l| is_managed_id(&l))
+}
+
+/// A running process: its name, or its executable's path / bundle.
+pub fn is_managed_process(name: &str, exe: &str) -> bool {
+    is_managed_name(name) || is_managed_id(name) || (!exe.is_empty() && is_managed_path(exe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +181,49 @@ mod tests {
         assert!(is_managed_name("Falcon.app"));
         assert!(!is_managed_id("com.google.keystone.agent"));
         assert!(!is_managed_name("Slack"));
+    }
+
+    #[test]
+    fn paths_and_processes() {
+        // vendor ids that have no word of their own used to slip through
+        assert!(is_managed_process(
+            "com.microsoft.dlp.daemon",
+            "/Library/Application Support/Microsoft/DLP/com.microsoft.dlp.daemon.app/Contents/MacOS/com.microsoft.dlp.daemon"
+        ));
+        assert!(is_managed_process(
+            "pmd",
+            "/Library/Application Support/PaloAltoNetworks/Traps/bin/pmd"
+        ));
+        assert!(is_managed_process(
+            "elastic-endpoint",
+            "/Library/Elastic/Endpoint/elastic-endpoint"
+        ));
+        assert!(is_managed_path("/Applications/Falcon.app"));
+        assert!(is_managed_path(
+            "/Users/x/Library/LaunchAgents/com.zscaler.tray.plist"
+        ));
+        assert!(!is_managed_path("/Applications/Slack.app"));
+        assert!(!is_managed_process("yt-dlp", "/opt/homebrew/bin/yt-dlp"));
+        // bundle id / plist Label read from disk
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("Innocent.app/Contents");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("Info.plist"),
+            r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.sentinelone.agent</string></dict></plist>"#,
+        )
+        .unwrap();
+        let p = d.path().join("Innocent.app");
+        assert!(is_managed_path(p.to_str().unwrap()));
+        assert!(is_managed_path(
+            p.join("Contents/MacOS/x").to_str().unwrap()
+        ));
+        let pl = d.path().join("agent.plist");
+        std::fs::write(
+            &pl,
+            r#"<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.jamf.management.agent</string></dict></plist>"#,
+        )
+        .unwrap();
+        assert!(is_managed_path(pl.to_str().unwrap()));
     }
 }

@@ -51,7 +51,10 @@ unsafe extern "C" {
         queue: *mut c_void,
     ) -> *mut c_void;
     fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
-    fn dispatch_source_set_event_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_set_event_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
     fn dispatch_source_get_data(source: *mut c_void) -> usize;
     fn dispatch_resume(object: *mut c_void);
 }
@@ -276,7 +279,10 @@ mod tests {
         assert_eq!(toks.len(), 2);
         let c = CString::new(THERMAL).unwrap();
         let mut check = 0;
-        assert_eq!(unsafe { notify_register_check(c.as_ptr(), &mut check) }, NOTIFY_STATUS_OK);
+        assert_eq!(
+            unsafe { notify_register_check(c.as_ptr(), &mut check) },
+            NOTIFY_STATUS_OK
+        );
         assert_ne!(thermal_state(check).as_deref(), Some("?"));
         unsafe { libc::close(fd) };
     }

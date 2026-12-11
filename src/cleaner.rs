@@ -925,16 +925,27 @@ fn walk_bytes(p: &Path, seen: &Mutex<HashSet<(u64, u64)>>) -> u64 {
 }
 
 pub fn measure(it: &Arc<Item>) {
-    it.set_kb(None);
-    let it = it.clone();
+    measure_group(vec![it.clone()]);
+}
+
+/// Measure several items that share one path with a single walk.
+pub fn measure_group(items: Vec<Arc<Item>>) {
+    let Some(first) = items.first().cloned() else {
+        return;
+    };
+    for it in &items {
+        it.set_kb(None);
+    }
     PENDING.fetch_add(1, Ordering::Relaxed);
     rayon::spawn(move || {
-        let kb = if it.isdir {
-            dir_kb(Path::new(&it.path))
+        let kb = if first.isdir {
+            dir_kb(Path::new(&first.path))
         } else {
-            file_kb(&it.path)
+            file_kb(&first.path)
         };
-        it.set_kb(Some(kb));
+        for it in &items {
+            it.set_kb(Some(kb));
+        }
         PENDING.fetch_sub(1, Ordering::Relaxed);
     });
 }
@@ -1335,14 +1346,6 @@ fn walk_large(
     });
 }
 
-fn bundle_id(app: &str) -> Option<String> {
-    let v = plist::Value::from_file(format!("{}/Contents/Info.plist", app)).ok()?;
-    v.as_dictionary()?
-        .get("CFBundleIdentifier")?
-        .as_string()
-        .map(String::from)
-}
-
 pub fn scan_apps(ctx: &Ctx, out: &Shared) {
     let mut paths: Vec<String> = Vec::new();
     let mut add_dir = |d: &str, nested: bool| {
@@ -1386,7 +1389,7 @@ pub fn scan_apps(ctx: &Ctx, out: &Shared) {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let managed = managed::is_managed_name(&name)
-            || bundle_id(&p).is_some_and(|b| managed::is_managed_id(&b));
+            || managed::bundle_id(&p).is_some_and(|b| managed::is_managed_id(&b));
         let (level, note) = if managed {
             (
                 Level::Careful,
@@ -1441,6 +1444,10 @@ pub fn list_dir(ctx: &Ctx, path: &str, parent_level: Level) -> Result<Vec<Arc<It
             if isdir { Mode::Dir } else { Mode::File },
         );
         it.isdir = isdir;
+        if managed::is_managed_path(&it.path) {
+            it.set_level(Level::Careful);
+            it.note = "Company-managed / security software. Do not remove.".into();
+        }
         let it = Arc::new(it);
         if isdir {
             measure(&it);
@@ -1498,6 +1505,11 @@ impl Plan {
                     if !ctx.can_trash(&it.path) {
                         plan.skipped
                             .push(format!("{} (protected location)", ctx.tilde(&it.path)));
+                    } else if managed::is_managed_path(&it.path) {
+                        plan.skipped.push(format!(
+                            "{} (company-managed - not touched)",
+                            ctx.tilde(&it.path)
+                        ));
                     } else if it.level() == Level::Careful {
                         plan.skipped
                             .push(format!("{} (CAREFUL - remove it yourself)", it.label));
@@ -1570,7 +1582,7 @@ impl Plan {
                     Ok(rd) => {
                         for e in rd.filter_map(Result::ok) {
                             let k = e.path().to_string_lossy().into_owned();
-                            if ctx.can_trash(&k) {
+                            if ctx.can_trash(&k) && !managed::is_managed_path(&k) {
                                 paths.push(k);
                             }
                         }
@@ -1609,7 +1621,8 @@ pub fn export_script(ctx: &Ctx, sel: &[Arc<Item>]) -> std::io::Result<String> {
         )
     )?;
     let mut sel: Vec<&Arc<Item>> = sel.iter().collect();
-    sel.sort_by_key(|i| std::cmp::Reverse(i.kb().unwrap_or(0)));
+    // sizes change while measuring: read each key once (an inconsistent sort panics)
+    sel.sort_by_cached_key(|i| std::cmp::Reverse(i.kb().unwrap_or(0)));
     for it in sel {
         let lvl = if it.level() == Level::None {
             "-"
@@ -1709,6 +1722,55 @@ mod tests {
             ))],
         );
         assert!(plan2.trash.is_empty());
+    }
+
+    #[test]
+    fn plan_refuses_managed_paths_from_browse() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let la = home.join("Library/LaunchAgents");
+        fs::create_dir_all(&la).unwrap();
+        fs::write(la.join("com.zscaler.tray.plist"), "x").unwrap();
+        fs::write(la.join("com.example.mine.plist"), "x").unwrap();
+        let ctx = Ctx::new(home.to_str().unwrap());
+        // Browse gives entries Level::None; list_dir now marks managed ones CAREFUL
+        let items = list_dir(&ctx, la.to_str().unwrap(), Level::None).unwrap();
+        let z = items
+            .iter()
+            .find(|i| i.path.ends_with("zscaler.tray.plist"))
+            .unwrap();
+        assert_eq!(z.level(), Level::Careful);
+        // and Plan refuses them even if the level were lost
+        let mk = |n: &str| {
+            Arc::new(Item::new(
+                n,
+                la.join(n).to_string_lossy(),
+                Level::None,
+                Mode::File,
+            ))
+        };
+        let plan = Plan::build(
+            &ctx,
+            vec![mk("com.zscaler.tray.plist"), mk("com.example.mine.plist")],
+        );
+        assert_eq!(plan.trash.len(), 1);
+        assert!(plan.trash[0].0.path.ends_with("com.example.mine.plist"));
+        assert!(
+            plan.skipped[0].contains("company-managed"),
+            "{:?}",
+            plan.skipped
+        );
+        // a "contents" item never expands into a managed child
+        let mut it = Item::new("agents", la.to_string_lossy(), Level::Safe, Mode::Contents);
+        it.isdir = true;
+        let plan = Plan {
+            trash: vec![(Arc::new(it), Eff::Contents)],
+            cmds: vec![],
+            skipped: vec![],
+        };
+        let mut errs = vec![];
+        let paths = plan.trash_paths(&ctx, &mut errs);
+        assert!(paths.iter().all(|p| !p.contains("zscaler")), "{:?}", paths);
     }
 
     #[test]

@@ -249,6 +249,8 @@ pub struct App {
     pub terminal_request: Option<(Vec<Cmd>, Then)>,
     pub quit: bool,
     pub trashed_kb: u64,
+    /// Size of the Trash for the Empty Trash dialog: None = measuring, Some(None) = unknown.
+    pub trash_size: Arc<Mutex<Option<Option<u64>>>>,
     /// rows visible in the current list (set while drawing), for PgUp/PgDn
     pub page: usize,
 }
@@ -309,6 +311,7 @@ impl App {
             terminal_request: None,
             quit: false,
             trashed_kb: 0,
+            trash_size: Default::default(),
             page: 10,
             args,
         }
@@ -415,12 +418,13 @@ impl App {
                     && lvl.is_none_or(|l| it.level() == l)
             })
             .collect();
+        // Sizes and levels are atomics that scanner threads update during the sort; a key that
+        // changes mid-sort makes Rust's sort panic. sort_by_cached_key reads each key once.
         match SORTS[self.cv.sort] {
-            "size" => {
-                out.sort_by_key(|i| std::cmp::Reverse(i.kb().map(|k| k as i128).unwrap_or(-1)))
-            }
-            "name" => out.sort_by_key(|i| i.label.to_lowercase()),
-            _ => out.sort_by_key(|i| (i.level(), std::cmp::Reverse(i.kb().unwrap_or(0)))),
+            "size" => out
+                .sort_by_cached_key(|i| std::cmp::Reverse(i.kb().map(|k| k as i128).unwrap_or(-1))),
+            "name" => out.sort_by_cached_key(|i| i.label.to_lowercase()),
+            _ => out.sort_by_cached_key(|i| (i.level(), std::cmp::Reverse(i.kb().unwrap_or(0)))),
         }
         out
     }
@@ -453,14 +457,51 @@ impl App {
     }
 
     fn after_change(&self, path: &str, removed: bool) {
-        let prefix = format!("{}/", path);
+        let p = vec![path.to_string()];
+        if removed {
+            self.after_changes(&p, &[]);
+        } else {
+            self.after_changes(&[], &p);
+        }
+    }
+
+    /// `removed` paths are gone (their items and everything below are hidden); `changed`
+    /// paths and every ancestor of either are re-measured, each distinct path once.
+    fn after_changes(&self, removed: &[String], changed: &[String]) {
+        use std::collections::{HashMap, HashSet};
+        use std::path::Path;
+        let removed_set: HashSet<&str> = removed.iter().map(|s| s.as_str()).collect();
+        let mut remeasure: HashSet<&str> = changed.iter().map(|s| s.as_str()).collect();
+        for p in removed.iter().chain(changed) {
+            let mut cur = Path::new(p.as_str()).parent();
+            while let Some(a) = cur.and_then(|a| a.to_str()) {
+                if !remeasure.insert(a) {
+                    break; // its ancestors are in already
+                }
+                cur = Path::new(a).parent();
+            }
+        }
+        let is_removed = |p: &str| {
+            let mut cur = Some(Path::new(p));
+            while let Some(a) = cur {
+                if a.to_str().is_some_and(|s| removed_set.contains(s)) {
+                    return true;
+                }
+                cur = a.parent();
+            }
+            false
+        };
+        let mut groups: HashMap<String, Vec<Arc<Item>>> = HashMap::new();
         for it in self.all_items() {
-            if removed && (it.path == path || it.path.starts_with(&prefix)) {
+            if !removed_set.is_empty() && is_removed(&it.path) {
                 it.set_gone(true);
                 it.set_selected(false);
-            } else if it.path == path || path.starts_with(&format!("{}/", it.path)) {
-                cleaner::measure(&it);
+            } else if remeasure.contains(it.path.as_str()) {
+                groups.entry(it.path.clone()).or_default().push(it);
             }
+        }
+        for (_, g) in groups {
+            cleaner::measure_group(g);
         }
     }
 
@@ -719,7 +760,7 @@ impl App {
                             "Manual item: {}",
                             it.cmd.clone().unwrap_or_default()
                         ));
-                    } else if it.level() == Level::Careful {
+                    } else if it.level() == Level::Careful || managed::is_managed_path(&it.path) {
                         self.flash(format!("CAREFUL item - remove it yourself: {}", it.note));
                     } else {
                         it.set_selected(!it.selected());
@@ -848,14 +889,18 @@ impl App {
     }
 
     fn ask_empty_trash(&mut self) {
-        let size = match maint::trash_kb(self.ctx) {
-            Some(kb) => hsize_kb(Some(kb)),
-            None => "size unknown without Full Disk Access".into(),
-        };
+        // Measuring a big Trash takes seconds: do it on a plain thread and let the dialog
+        // show the size when it arrives (ui reads `trash_size`), instead of freezing here.
+        *self.trash_size.lock().unwrap() = None;
+        let (out, ctx) = (self.trash_size.clone(), self.ctx);
+        std::thread::spawn(move || {
+            let kb = maint::trash_kb(ctx);
+            *out.lock().unwrap() = Some(kb);
+        });
         self.confirm_typed(
             "Empty Trash?",
             vec![
-                format!("Permanently delete everything in the Trash ({}).", size),
+                "Permanently delete everything in the Trash.".into(),
                 "This cannot be undone.".into(),
             ],
             Action::EmptyTrash,
@@ -956,7 +1001,7 @@ impl App {
                 p.name
             ));
         }
-        if managed::is_managed_name(&p.name) || managed::is_managed_name(&p.exe) {
+        if managed::is_managed_process(&p.name, &p.exe) {
             return Some(format!(
                 "{} looks like company-managed security software - not touched here.",
                 p.name
@@ -1248,23 +1293,25 @@ impl App {
                         &paths,
                         safety::trash_mode(),
                     ));
-                    for (it, m) in &plan.trash {
-                        self.after_change(&it.path, *m != Eff::Contents);
-                        for p in paths
-                            .iter()
-                            .filter(|p| p.starts_with(&format!("{}/", it.path)))
-                        {
-                            if !safety::lexists(p) {
-                                self.after_change(p, true);
-                            }
-                        }
-                    }
+                    // one pass for the whole plan: hide what is gone, re-measure each
+                    // affected folder (and the Trash) once
+                    let removed: Vec<String> =
+                        paths.into_iter().filter(|p| !safety::lexists(p)).collect();
+                    let mut changed: Vec<String> = plan
+                        .trash
+                        .iter()
+                        .filter(|(_, m)| *m == Eff::Contents)
+                        .map(|(it, _)| it.path.clone())
+                        .collect();
+                    changed.push(self.ctx.trash.clone());
+                    self.after_changes(&removed, &changed);
                     self.trashed_kb += tkb;
+                } else {
+                    self.after_change(&self.ctx.trash.clone(), false);
                 }
                 for it in self.all_items() {
                     it.set_selected(false);
                 }
-                self.after_change(&self.ctx.trash.clone(), false);
                 if !plan.cmds.is_empty() {
                     let cmds = plan
                         .cmds

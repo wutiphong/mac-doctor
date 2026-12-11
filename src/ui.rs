@@ -422,7 +422,23 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         .take(maxl)
         .map(|l| Line::from(l.as_str()))
         .collect();
-    let h = shown.len() as u16 + 4 + if typed.is_some() { 3 } else { 0 };
+    // Empty Trash: size is measured in the background and filled in when ready
+    let trash_line = matches!(
+        app.modal,
+        Modal::Confirm {
+            action: Action::EmptyTrash,
+            ..
+        }
+    )
+    .then(|| match *app.trash_size.lock().unwrap() {
+        None => "Trash size: measuring...".to_string(),
+        Some(None) => "Trash size: unknown without Full Disk Access".to_string(),
+        Some(Some(kb)) => format!("Trash size: {}", hsize_kb(Some(kb))),
+    });
+    let h = shown.len() as u16
+        + 4
+        + if typed.is_some() { 3 } else { 0 }
+        + if trash_line.is_some() { 1 } else { 0 };
     let r = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -431,6 +447,12 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     };
     f.render_widget(Clear, r);
     let mut text = shown;
+    if let Some(t) = trash_line {
+        text.push(Line::from(Span::styled(
+            t,
+            Style::new().fg(theme::p().warn).bold(),
+        )));
+    }
     text.push(Line::from(""));
     if let Some((ph, input)) = &typed {
         let p = theme::p();
@@ -803,15 +825,14 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!(" {} ", SUBS[app.cv.sub])
     };
-    let maxkb = vis
-        .iter()
-        .map(|i| i.kb().unwrap_or(0))
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    // one read per item: sizes change under us while measuring (a second, larger read
+    // would push the bar past 10 and underflow `10 - n`)
+    let kbs: Vec<Option<u64>> = vis.iter().map(|i| i.kb()).collect();
+    let maxkb = kbs.iter().map(|k| k.unwrap_or(0)).max().unwrap_or(1).max(1);
     let rows: Vec<Row> = vis
         .iter()
-        .map(|it| {
+        .zip(&kbs)
+        .map(|(it, kb)| {
             let mark = if it.mode == crate::cleaner::Mode::Manual {
                 " - "
             } else if it.selected() {
@@ -820,7 +841,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
                 "[ ]"
             };
             let info = if browse {
-                let n = (10 * it.kb().unwrap_or(0) / maxkb) as usize;
+                let n = ((10 * kb.unwrap_or(0) / maxkb) as usize).min(10);
                 format!("[{}{}]", "#".repeat(n), " ".repeat(10 - n))
             } else {
                 it.get_extra()
@@ -833,7 +854,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             Row::new(vec![
                 Span::raw(mark),
                 Span::styled(it.level().as_str(), level_style(it.level())),
-                Span::raw(format!("{:>10}", hsize_kb(it.kb()))),
+                Span::raw(format!("{:>10}", hsize_kb(*kb))),
                 Span::raw(it.label.clone()),
                 Span::styled(info, Style::new().fg(theme::p().muted)),
             ])
