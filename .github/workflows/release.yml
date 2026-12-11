@@ -1,0 +1,298 @@
+name: Release
+
+# Push a tag such as v0.1.0-alpha.1 (matching Cargo.toml's version) to build the
+# binaries, publish a GitHub Release with them, and write the Homebrew formula.
+# Run it by hand (workflow_dispatch) on a branch for a dry run: it builds and
+# brew-checks the archives, and publishes nothing.
+#
+# Same pipeline as wutiphong/podlight, macOS only: mac-doctor reads macOS-only
+# interfaces (launchctl, pmset, the Trash, Spotlight...).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Read-only by default: the build jobs run every dependency's build scripts.
+# Only the release job, which builds nothing, may write.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Gates. Nothing is published, and the tap is not touched, unless all of
+  # them pass on the tagged commit.
+
+  # The tag is on main, matches Cargo.toml, and the tagged source passes the
+  # same fmt, clippy and tests as CI (built without CI's cache).
+  source:
+    name: tag, fmt, clippy, test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the tag is on main and matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "$GITHUB_REF_NAME ($GITHUB_SHA) is not a commit on main" >&2
+            exit 1
+          }
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      # The release notes the release job will publish, so a trial run on a
+      # branch tries the script too (it reads the tags this checkout has).
+      - name: Release notes
+        run: |
+          ref=HEAD
+          [ "$GITHUB_REF_TYPE" = tag ] && ref=$GITHUB_REF_NAME
+          packaging/release-notes.sh "$ref"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+  # cargo audit, cargo deny and zizmor (security.yml): no release with a
+  # known vulnerability, a yanked crate, a license outside deny.toml, a crate
+  # from outside crates.io, or a mistake in a workflow.
+  security:
+    uses: ./.github/workflows/security.yml
+
+  # CodeQL on the tagged commit (codeql.yml), then no open code scanning
+  # alert for it: an alert that is a false positive has to be dismissed, with
+  # a reason, in the repository's Security tab first.
+  codeql:
+    uses: ./.github/workflows/codeql.yml
+    permissions:
+      contents: read
+      security-events: write
+
+  alerts:
+    name: no open code scanning alerts
+    needs: codeql
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: read
+    steps:
+      - name: Check the code scanning alerts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An empty alert list only counts if CodeQL did analyze this commit
+          # in both languages; otherwise the check would pass by default.
+          done=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/analyses?ref=$GITHUB_REF&per_page=100" \
+            --jq ".[] | select(.commit_sha == \"$GITHUB_SHA\") | .category" | sort -u)
+          for c in /language:rust /language:actions; do
+            grep -Fxq "$c" <<<"$done" || { echo "no CodeQL analysis $c for $GITHUB_SHA" >&2; exit 1; }
+          done
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&per_page=100" \
+            --jq '.[] | "\(.rule.security_severity_level // .rule.severity) \(.rule.id) \(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line) \(.html_url)"')
+          if [ -n "$open" ]; then
+            echo "open code scanning alerts for $GITHUB_REF_NAME:" >&2
+            echo "$open" >&2
+            exit 1
+          fi
+
+  # Both macOS targets on one macOS runner. The job then installs the release
+  # formula pointed at its own archives, before anything is published.
+  build:
+    name: build macos
+    runs-on: macos-latest
+    # Signs where each archive was built (Sigstore, through GitHub), so the
+    # release job and anyone downloading can check it came from this workflow.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TARGETS: aarch64-apple-darwin,x86_64-apple-darwin
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # The archives are named after Cargo.toml's version; on a tag, the
+      # source job has checked that the tag matches it.
+      - name: Read the version
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+
+      # No build cache here: a cache is shared with CI runs, and a release
+      # must be built only from the tagged source.
+      - name: Build
+        run: |
+          for t in ${TARGETS//,/ }; do
+            cargo build --release --locked --target "$t"
+          done
+
+      # Each binary is for the right CPU, and the one for this runner starts
+      # and reports the version.
+      - name: Check the binaries
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          for t in ${TARGETS//,/ }; do
+            bin=target/$t/release/mac-doctor
+            case $t in
+              aarch64-apple-darwin) want=arm64 ;;
+              x86_64-apple-darwin) want=x86_64 ;;
+            esac
+            file "$bin"
+            file "$bin" | grep -q "$want" || { echo "not a $t binary" >&2; exit 1; }
+            if [ "$host" = "$t" ]; then
+              "$bin" --version | grep -Fx "mac-doctor $VERSION"
+            fi
+          done
+
+      - name: Package
+        run: |
+          for t in ${TARGETS//,/ }; do
+            name=mac-doctor-v$VERSION-$t
+            mkdir "$name"
+            cp "target/$t/release/mac-doctor" README.md LICENSE "$name/"
+            # Flat archive: Homebrew finds the binary at the top level.
+            tar -czf "$name.tar.gz" -C "$name" .
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
+
+      # What a tap user would do, before anything is published: install the
+      # release formula (packaging/homebrew/formula.sh) pointed at this job's
+      # archives, run its test and audit it. The release job checks the real
+      # formula's URLs and checksums.
+      - name: Install, test and audit the formula
+        run: |
+          MAC_DOCTOR_BASE_URL="file://$PWD" packaging/homebrew/formula.sh "$VERSION" . > local.rb
+          brew tap-new --no-git mac-doctor-check/local
+          # Newer Homebrew refuses formulas from a tap it was not told to trust.
+          if brew commands | grep -qx trust; then brew trust mac-doctor-check/local; fi
+          tap=$(brew --repository mac-doctor-check/local)
+          mkdir -p "$tap/Formula"
+          cp local.rb "$tap/Formula/mac-doctor.rb"
+          brew install mac-doctor-check/local/mac-doctor
+          brew test mac-doctor-check/local/mac-doctor
+          brew audit --strict --formula mac-doctor-check/local/mac-doctor
+          "$(brew --prefix)/bin/mac-doctor" --version | grep -Fx "mac-doctor $VERSION"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: mac-doctor-*.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: mac-doctor-*.tar.gz*
+
+  release:
+    needs: [source, security, alerts, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      # The whole history and its tags, for the release notes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the Homebrew formula
+        run: packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/mac-doctor.rb
+
+      # Before anything is published: each archive must match its checksum,
+      # hold exactly the expected files, and carry this repository's build
+      # attestation, and the formula may only point at this release's
+      # archives with those sums.
+      - name: Verify the archives and the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          want=$(printf '%s\n' ./ ./LICENSE ./README.md ./mac-doctor | LC_ALL=C sort)
+          for f in ./*.tar.gz; do
+            got=$(tar -tzf "$f" | LC_ALL=C sort)
+            [ "$got" = "$want" ] || { echo "$f holds:" >&2; echo "$got" >&2; exit 1; }
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done
+          prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/"
+          bad=$(grep -oE 'url "[^"]*"' mac-doctor.rb | grep -v "url \"$prefix" || true)
+          [ -z "$bad" ] || { echo "formula points elsewhere: $bad" >&2; exit 1; }
+          diff <(grep -oE 'sha256 "[0-9a-f]{64}"' mac-doctor.rb | cut -d'"' -f2 | sort) <(cut -d' ' -f1 ./*.sha256 | sort)
+
+      # What changed since the previous tag. GitHub's generated notes list
+      # pull requests, and changes here are merged locally without one.
+      - name: Write the release notes
+        run: packaging/release-notes.sh "$GITHUB_REF_NAME" > notes.md && cat notes.md
+
+      # A tag with a suffix (v0.1.0-alpha.1, v0.2.0-rc.1) is marked a pre-release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          [[ $GITHUB_REF_NAME == *-* ]] && pre=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md "${pre[@]}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formula
+          path: dist/mac-doctor.rb
+
+  # The checked formula is committed to the tap with TAP_GITHUB_TOKEN (a
+  # token that can write only to wutiphong/homebrew-tap). The secret lives in
+  # the "release" environment, so no other job can read it; the environment
+  # takes only v* tags and waits for the maintainer's approval.
+  tap:
+    name: update the tap
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: formula
+
+      - name: Update the tap
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        if: env.TAP_TOKEN != ''
+        run: |
+          git clone "https://x-access-token:$TAP_TOKEN@github.com/wutiphong/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp mac-doctor.rb tap/Formula/mac-doctor.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/mac-doctor.rb
+          git commit -m "mac-doctor $GITHUB_REF_NAME"
+          git push

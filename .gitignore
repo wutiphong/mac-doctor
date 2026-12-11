@@ -1,2 +1,4 @@
 /target
 CLAUDE.local.md
+.claude/
+.DS_Store

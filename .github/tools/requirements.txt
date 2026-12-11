@@ -1,0 +1,6 @@
+# zizmor for security.yml, pinned by hash: pip refuses any file whose
+# digest differs, even one served by PyPI under the same version. It has no
+# Python dependencies. Dependabot (pip) proposes updates with new hashes.
+zizmor==1.33.1 \
+    --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151 \
+    --hash=sha256:0927b0f2f86d67a98444ae7fe2529963e29ffc3acff73e588f479f33361c926c

@@ -1,0 +1,47 @@
+# cargo deny (security.yml, so also before every release): rules every crate
+# Cargo.lock pins must follow, for what ends up in the binary people install.
+
+[graph]
+all-features = true
+
+# Known vulnerabilities, and crates that are unmaintained or yanked: a yanked
+# version was pulled by its author, often for a reason that matters.
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+# Only licenses that let a MIT program be shipped as a binary. A new license
+# fails the check until someone reads it and adds it here.
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "0BSD",
+  "Zlib",
+  "BSL-1.0",
+  "Unlicense",
+  "Unicode-3.0",
+  "CDLA-Permissive-2.0", # webpki-root-certs: the Mozilla root certificates
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# A crate that runs code at build time could be swapped for one that does
+# something else: nothing may come from a git repository or a path.
+allow-wildcard-paths = false
+
+# Every crate comes from crates.io: no git dependencies, no other registries.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

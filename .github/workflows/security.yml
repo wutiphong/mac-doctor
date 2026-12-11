@@ -1,0 +1,72 @@
+name: Security
+
+# Checks nobody has to remember to run:
+# - cargo audit: known vulnerabilities (RustSec) in the crates Cargo.lock pins.
+# - cargo deny (deny.toml): the same advisories plus yanked crates, licenses
+#   outside the allowed list, and crates from anywhere but crates.io.
+# - zizmor: mistakes in these workflows (injection, credentials left on disk,
+#   cache poisoning, broad permissions, actions not pinned to a commit).
+# Weekly, because advisories appear without any change here; on changes to
+# the dependencies or workflows; and before every release: release.yml calls
+# this workflow and publishes nothing if it fails.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/**]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/**]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit
+        run: cargo audit
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny --locked check
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installed only from the wheels whose hashes .github/tools/requirements.txt
+      # lists, and run offline with no token: it reads the workflow files and
+      # nothing else, so a compromised copy would have nothing to take.
+      - name: Install zizmor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zizmor"
+          "$RUNNER_TEMP/zizmor/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps -r .github/tools/requirements.txt
+
+      - name: Scan the workflows
+        run: '"$RUNNER_TEMP/zizmor/bin/zizmor" --offline --format=github .github/'

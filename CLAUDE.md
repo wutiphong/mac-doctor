@@ -21,6 +21,16 @@ HOME=/path/to/fakehome MAC_DOCTOR_TRASH=rename ./target/release/mac-doctor --min
 `MAC_DOCTOR_TRASH=rename` forces rename-into-`$HOME/.Trash` (no `/usr/bin/trash`, no Finder),
 so a fake HOME never sends files to the real user's Trash.
 
+## Release
+- Version in `Cargo.toml` (alpha for now: `0.1.0-alpha.N`). Bump it, commit `Release vX`, push
+  main, then push the tag `vX`: `.github/workflows/release.yml` (same pipeline as podlight, macOS
+  only) gates on fmt/clippy/test, cargo audit/deny, zizmor and CodeQL, builds arm64 + x86_64,
+  brew-installs the formula from `packaging/homebrew/formula.sh`, publishes the GitHub Release
+  (pre-release for `-` tags) with notes from `packaging/release-notes.sh`, and the `tap` job
+  (environment `release`, approval + `TAP_GITHUB_TOKEN`) commits `Formula/mac-doctor.rb` to
+  wutiphong/homebrew-tap. Dry run: Actions > Release > Run workflow on a branch.
+- CI (`ci.yml`) runs on macOS: tests need launchctl, sh and macOS paths.
+
 ## Hard rules
 - **Never delete permanently** except the explicit "Empty Trash" action (`T`). All cleaning =
   move to Trash. Never add `remove_dir_all` / `remove_file` / `rm` code paths for user data.

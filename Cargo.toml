@@ -1,7 +1,13 @@
 [package]
 name = "mac-doctor"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
+description = "Terminal system doctor for macOS: resources, cleanup, processes, startup items, health checks"
+license = "MIT"
+repository = "https://github.com/wutiphong/mac-doctor"
+readme = "README.md"
+keywords = ["macos", "tui", "cleaner", "system", "monitor"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0.105"
