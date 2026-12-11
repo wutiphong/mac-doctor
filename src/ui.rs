@@ -168,6 +168,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     if matches!(app.modal, Modal::Detail { .. }) {
         draw_detail(f, app, area);
+    } else if matches!(app.modal, Modal::Run(_)) {
+        draw_run(f, app, area);
     } else if let Modal::ThemePick { sel, original } = app.modal {
         draw_theme_pick(f, sel, original, area);
     } else {
@@ -328,6 +330,98 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+/// In-app command run: live output of `runner::Job`, sticking to the tail unless scrolled up.
+fn draw_run(f: &mut Frame, app: &mut App, area: Rect) {
+    use crate::runner::Kind;
+    let r = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    let inner_w = r.width.saturating_sub(4) as usize;
+    let inner_h = r.height.saturating_sub(2) as usize;
+    let Modal::Run(rv) = &mut app.modal else {
+        return;
+    };
+    let p = theme::p();
+    let st = rv.job.lock();
+    let mut lines: Vec<Line> = Vec::new();
+    for (k, s) in st.lines() {
+        let style = match k {
+            Kind::Head => Style::new().fg(p.accent).bold(),
+            Kind::Cmd => Style::new().fg(p.muted),
+            Kind::Out => Style::new().fg(p.text),
+            Kind::Err => Style::new().fg(p.warn),
+            Kind::Ok => Style::new().fg(p.ok),
+            Kind::Bad => Style::new().fg(p.err).bold(),
+        };
+        for c in chunks(s, inner_w) {
+            lines.push(Line::from(Span::styled(c, style)));
+        }
+    }
+    let max = lines.len().saturating_sub(inner_h);
+    if rv.follow || rv.scroll >= max {
+        rv.scroll = max;
+        rv.follow = true;
+    }
+    let secs = rv.job.started.elapsed().as_secs_f64();
+    let (status, color) = if !st.done {
+        const SPIN: &[char] = &['|', '/', '-', '\\'];
+        let spin = SPIN[(rv.job.started.elapsed().as_millis() / 150) as usize % SPIN.len()];
+        (
+            format!(
+                " {} running {}/{}  {:.0}s ",
+                spin, st.current, st.total, secs
+            ),
+            p.accent,
+        )
+    } else if st.cancelled {
+        (" cancelled ".to_string(), p.err)
+    } else if st.failed > 0 {
+        (format!(" {} failed ", st.failed), p.err)
+    } else {
+        (" done ".to_string(), p.ok)
+    };
+    let keys = if st.done {
+        " Up/Down PgUp/PgDn Home/End scroll   Esc/Enter close "
+    } else {
+        " Up/Down PgUp/PgDn scroll   End follow   Esc cancel "
+    };
+    let pos = format!(
+        " {}-{} of {} ",
+        (rv.scroll + 1).min(lines.len()),
+        (rv.scroll + inner_h).min(lines.len()),
+        lines.len()
+    );
+    let title = format!(" {} ", rv.title);
+    let shown: Vec<Line> = lines.into_iter().skip(rv.scroll).take(inner_h).collect();
+    drop(st);
+    app.page = inner_h;
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(shown)
+            .block(
+                panel()
+                    .border_style(Style::new().fg(color))
+                    .title(title)
+                    .title(
+                        Line::from(Span::styled(status, Style::new().fg(color).bold()))
+                            .alignment(Alignment::Right),
+                    )
+                    .title_bottom(Line::from(keys).style(theme::muted()))
+                    .title_bottom(
+                        Line::from(pos)
+                            .alignment(Alignment::Right)
+                            .style(theme::muted()),
+                    )
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
+            )
+            .style(theme::base()),
+        r,
+    );
+}
+
 fn draw_theme_pick(f: &mut Frame, sel: usize, original: theme::Theme, area: Rect) {
     let p = theme::p();
     let mut lines = vec![Line::from("")];
@@ -382,7 +476,7 @@ fn draw_theme_pick(f: &mut Frame, sel: usize, original: theme::Theme, area: Rect
 
 fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     let (title, lines, prompt, color) = match &app.modal {
-        Modal::None | Modal::Detail { .. } | Modal::ThemePick { .. } => return,
+        Modal::None | Modal::Detail { .. } | Modal::ThemePick { .. } | Modal::Run(_) => return,
         Modal::Confirm {
             title,
             lines,

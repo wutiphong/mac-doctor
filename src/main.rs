@@ -4,6 +4,7 @@ mod events;
 mod maint;
 mod managed;
 mod metrics;
+mod runner;
 mod safety;
 mod startup;
 mod theme;
@@ -139,6 +140,7 @@ fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<
 fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
     let mut app = app::App::new(args);
     loop {
+        app.tick();
         term.draw(|f| ui::draw(f, &mut app))?;
         if let Some(action) = app.deferred.take() {
             app.execute(action);
@@ -151,6 +153,9 @@ fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
             continue;
         }
         if app.quit {
+            if let Some(job) = app.running() {
+                job.cancel();
+            }
             break;
         }
         if let Some(p) = util::BG_PANIC
@@ -160,7 +165,9 @@ fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
         {
             app.flash(format!("Background task failed: {}", p));
         }
-        if event::poll(Duration::from_millis(250))?
+        // live command output: redraw more often
+        let wait = if app.running().is_some() { 100 } else { 250 };
+        if event::poll(Duration::from_millis(wait))?
             && let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
         {
