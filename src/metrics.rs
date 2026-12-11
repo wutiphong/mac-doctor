@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,13 @@ use crate::util;
 
 pub const HIST: usize = 240;
 pub const DATA_VOL: &str = "/System/Volumes/Data";
+/// Default sampling interval (like htop's default delay).
+pub const DEFAULT_INTERVAL: f64 = 1.5;
+/// `ps` (~25 ms for ~750 processes) only fills in other users' processes, so it runs less often.
+const PS_EVERY: Duration = Duration::from_secs(5);
+
+/// Set by the UI: the per-process list is only collected while a tab shows it.
+pub static WANT_PROCS: AtomicBool = AtomicBool::new(true);
 
 #[derive(Clone, Default, Debug)]
 pub struct SysInfo {
@@ -276,6 +284,10 @@ pub struct Sampler {
     users: HashMap<u32, String>,
     last_net: Option<Instant>,
     last_slow: Option<Instant>,
+    /// Collect the per-process list this sample (the costly part).
+    pub want_procs: bool,
+    ps_cache: HashMap<u32, (u32, u64, u64, f32)>,
+    last_ps: Option<Instant>,
     pub m: Metrics,
 }
 
@@ -292,6 +304,9 @@ impl Sampler {
             users: HashMap::new(),
             last_net: None,
             last_slow: None,
+            want_procs: true,
+            ps_cache: HashMap::new(),
+            last_ps: None,
             m: Metrics {
                 info,
                 ..Default::default()
@@ -303,16 +318,6 @@ impl Sampler {
         let m = &mut self.m;
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_memory()
-                .with_cpu()
-                .with_exe(UpdateKind::OnlyIfNotSet)
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_user(UpdateKind::OnlyIfNotSet),
-        );
         m.cpu = self.sys.global_cpu_usage();
         m.per_core = self.sys.cpus().iter().map(|c| c.usage()).collect();
         push_hist(&mut m.cpu_hist, m.cpu.round() as u64);
@@ -373,8 +378,30 @@ impl Sampler {
             m.disk_free = f;
         }
 
+        if self.want_procs {
+            self.sample_procs();
+        }
+        self.m.samples += 1;
+    }
+
+    fn sample_procs(&mut self) {
+        let m = &mut self.m;
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_user(UpdateKind::OnlyIfNotSet),
+        );
         // sysinfo can't read other users' processes without root; `ps` can (uid, rss, age).
-        let ps = ps_table();
+        if self.last_ps.is_none_or(|t| t.elapsed() >= PS_EVERY) {
+            self.ps_cache = ps_table();
+            self.last_ps = Some(Instant::now());
+        }
+        let ps = &self.ps_cache;
         let mut procs = Vec::with_capacity(self.sys.processes().len());
         for (pid, p) in self.sys.processes() {
             let pid = pid.as_u32();
@@ -424,12 +451,11 @@ impl Sampler {
             });
         }
         m.procs = procs;
-        m.samples += 1;
     }
 }
 
 /// Start the background sampler. The shared copy is replaced after every sample.
-pub fn spawn() -> Arc<Mutex<Metrics>> {
+pub fn spawn(interval: Duration) -> Arc<Mutex<Metrics>> {
     let shared = Arc::new(Mutex::new(Metrics::default()));
     let out = shared.clone();
     std::thread::spawn(move || {
@@ -437,9 +463,10 @@ pub fn spawn() -> Arc<Mutex<Metrics>> {
         *out.lock().unwrap() = s.m.clone();
         std::thread::sleep(Duration::from_millis(250));
         loop {
+            s.want_procs = WANT_PROCS.load(Ordering::Relaxed);
             s.sample();
             *out.lock().unwrap() = s.m.clone();
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(interval);
         }
     });
     shared

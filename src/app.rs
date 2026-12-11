@@ -257,7 +257,9 @@ impl App {
     pub fn new(args: Args) -> App {
         let ctx = safety::ctx();
         let uid = unsafe { libc::getuid() };
-        let metrics = metrics::spawn();
+        let metrics = metrics::spawn(std::time::Duration::from_secs_f64(
+            args.interval.clamp(0.5, 10.0),
+        ));
         let checks = Checks::new();
         checks.refresh(ctx, metrics.clone(), uid);
         let opts = cleaner::Opts {
@@ -356,6 +358,8 @@ impl App {
 
     pub fn set_tab(&mut self, t: usize) {
         self.tab = t;
+        // only Dashboard (top processes) and Processes need the per-process list
+        metrics::WANT_PROCS.store(matches!(t, T_DASH | T_PROC), Ordering::Relaxed);
         match t {
             T_CLEAN => self.scanner.start(self.ctx),
             T_START if !self.sv.started => self.rescan_startup(),

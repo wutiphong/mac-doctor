@@ -46,9 +46,11 @@ so a fake HOME never sends files to the real user's Trash.
   (atomics, shared with scanner threads), `Scanner` (background thread; sizes via rayon
   parallel walker `dir_kb`, like `du -sk`), `Plan` (dedupe children, refuse protected/CAREFUL),
   `export_script` (shell-quoted, all commented out).
-- `metrics.rs` - sysinfo sampler thread (1.5 s): CPU/cores, memory, pressure (sysctl), swap,
-  load, net rates, disk (statvfs on /System/Volumes/Data), battery (pmset + ioreg), thermal,
-  processes (other users' uid/rss/cpu/age filled from `ps`).
+- `metrics.rs` - sysinfo sampler thread (`--interval`, default 1.5 s): CPU/cores, memory,
+  pressure (sysctl), swap, load, net rates, disk (statvfs on /System/Volumes/Data), battery
+  (pmset + ioreg), thermal, processes (other users' uid/rss/cpu/age filled from `ps`, cached 5 s).
+  The process list (the costly part) is only sampled while Dashboard/Processes is shown
+  (`WANT_PROCS`, set in `App::set_tab`).
 - `startup.rs` - LaunchAgents (user/global) + LaunchDaemons; disabled state from
   `launchctl print-disabled`, running from `launchctl list` / `launchctl print system`.
   Toggle = `launchctl disable|enable` + `bootout|bootstrap` (reversible). Remove = own agents only.

@@ -41,6 +41,9 @@ pub struct Args {
     /// Print a one-shot system + health report and exit (no TUI)
     #[arg(long)]
     pub report: bool,
+    /// Seconds between samples of CPU, memory, network and processes (0.5-10)
+    #[arg(long, default_value_t = metrics::DEFAULT_INTERVAL)]
+    pub interval: f64,
     /// Colour theme (default: the last one picked with `t`, else dark)
     #[arg(long, value_enum)]
     pub theme: Option<theme::Theme>,
