@@ -78,6 +78,24 @@ impl Drop for SigGuard {
     }
 }
 
+/// Raise the open-files soft limit (terminals on macOS start at 256) to what the system
+/// allows. Size walks run in parallel; the walks themselves close each directory before
+/// recursing, this is headroom for everything else running at the same time.
+fn raise_fd_limit() {
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return;
+        }
+        // macOS refuses more than OPEN_MAX (10240) for the soft limit
+        let want = rl.rlim_max.min(10240);
+        if rl.rlim_cur < want {
+            rl.rlim_cur = want;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+        }
+    }
+}
+
 fn parse_interval(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(v) if v.is_finite() && (0.5..=10.0).contains(&v) => Ok(v),
@@ -183,6 +201,7 @@ fn main() {
         eprintln!("mac-doctor is for macOS only.");
         std::process::exit(1);
     }
+    raise_fd_limit();
     if args.report {
         maint::print_report(safety::ctx());
         return;

@@ -946,22 +946,36 @@ pub fn dir_kb_cancel(p: &Path, cancel: Option<&AtomicBool>) -> Option<u64> {
     Some(bytes / 1024)
 }
 
+/// A directory's entries as (path, file type), with the directory closed again. A `DirEntry`
+/// keeps its directory's descriptor open, so holding entries while recursing in parallel
+/// keeps (depth x threads) descriptors open per walk: several walks at once ran out of them
+/// (macOS default limit: 256) and `read_dir` failed, silently skipping whole subtrees.
+fn dir_entries(p: &Path) -> Option<Vec<(PathBuf, Option<fs::FileType>)>> {
+    let rd = fs::read_dir(p).ok()?;
+    Some(
+        rd.filter_map(Result::ok)
+            .map(|e| (e.path(), e.file_type().ok()))
+            .collect(),
+    )
+}
+
 fn walk_bytes(p: &Path, seen: &Mutex<HashSet<(u64, u64)>>, cancel: Option<&AtomicBool>) -> u64 {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return 0;
     }
-    let Ok(rd) = fs::read_dir(p) else { return 0 };
-    let ents: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+    let Some(ents) = dir_entries(p) else { return 0 };
     ents.par_iter()
-        .map(|e| {
-            let Ok(md) = e.metadata() else { return 0 }; // lstat: does not follow links
+        .map(|(path, _)| {
+            let Ok(md) = fs::symlink_metadata(path) else {
+                return 0;
+            }; // lstat: no links
             if !md.is_dir() && md.nlink() > 1 && !seen.lock().unwrap().insert((md.dev(), md.ino()))
             {
                 return 0;
             }
             let mut b = md.blocks() * 512;
             if md.is_dir() {
-                b += walk_bytes(&e.path(), seen, cancel);
+                b += walk_bytes(path, seen, cancel);
             }
             b
         })
@@ -1291,15 +1305,15 @@ fn walk_projects(
     prune: &HashSet<PathBuf>,
     found: &(dyn Fn(PathBuf) + Sync),
 ) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let ents: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
-    ents.par_iter().for_each(|e| {
-        let Ok(ft) = e.file_type() else { return };
-        if !ft.is_dir() {
+    let Some(ents) = dir_entries(dir) else { return };
+    ents.into_par_iter().for_each(|(path, ft)| {
+        if !ft.is_some_and(|t| t.is_dir()) {
             return;
         }
-        let path = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if prune.contains(&path) || name.ends_with(".photoslibrary") || name.ends_with(".app") {
             return;
         }
@@ -1398,16 +1412,15 @@ fn walk_large(
     prune: &HashSet<PathBuf>,
     f: &(dyn Fn(PathBuf, fs::Metadata) + Sync),
 ) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let ents: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
-    ents.par_iter().for_each(|e| {
-        let Ok(md) = e.metadata() else { return };
-        let path = e.path();
+    let Some(ents) = dir_entries(dir) else { return };
+    ents.into_par_iter().for_each(|(path, _)| {
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            return;
+        };
         if md.is_dir() {
-            let name = e.file_name();
             if md.dev() != dev
                 || prune.contains(&path)
-                || name.to_string_lossy().ends_with(".photoslibrary")
+                || path.to_string_lossy().ends_with(".photoslibrary")
             {
                 return;
             }
@@ -1769,6 +1782,52 @@ mod tests {
             KNOWN
                 .iter()
                 .all(|k| k.0 != Level::Safe || k.3 != Mode::Manual || k.4.is_some())
+        );
+    }
+
+    /// Run by `walk_under_low_fd_limit` in a child with `ulimit -n 64`.
+    #[test]
+    #[ignore]
+    fn deep_walk_inner() {
+        let d = tempfile::tempdir().unwrap();
+        // 4 deep chains of 80 levels: holding a descriptor per level would need > 64
+        let mut files = 0;
+        for c in 0..4 {
+            let mut p = d.path().join(format!("c{}", c));
+            for i in 0..80 {
+                p = p.join(format!("d{}", i));
+            }
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("f"), vec![1u8; 64 * 1024]).unwrap();
+            files += 1;
+        }
+        let kb = dir_kb(d.path());
+        assert!(kb >= files * 64, "kb={} - subtrees were skipped", kb);
+        let mut found = Vec::new();
+        let m = Mutex::new(&mut found);
+        walk_large(
+            d.path(),
+            fs::metadata(d.path()).unwrap().dev(),
+            60 * 1024,
+            &HashSet::new(),
+            &|p, _| m.lock().unwrap().push(p),
+        );
+        assert_eq!(found.len(), files as usize);
+    }
+
+    #[test]
+    fn walk_under_low_fd_limit() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 64 && exec \"$0\" --exact cleaner::tests::deep_walk_inner --ignored --test-threads=1")
+            .arg(exe)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 
