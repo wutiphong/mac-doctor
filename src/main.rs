@@ -5,6 +5,7 @@ mod managed;
 mod metrics;
 mod safety;
 mod startup;
+mod theme;
 mod ui;
 mod util;
 
@@ -40,6 +41,9 @@ pub struct Args {
     /// Print a one-shot system + health report and exit (no TUI)
     #[arg(long)]
     pub report: bool,
+    /// Colour theme (default: the last one picked with `t`, else dark)
+    #[arg(long, value_enum)]
+    pub theme: Option<theme::Theme>,
 }
 
 /// Leave the TUI, run commands with the real terminal (so sudo can prompt), come back.
@@ -120,6 +124,11 @@ fn main() {
         eprintln!("Run this in a terminal (or use --report).");
         std::process::exit(1);
     }
+    theme::set(
+        args.theme
+            .or_else(|| theme::load(safety::ctx()))
+            .unwrap_or(theme::Theme::Dark),
+    );
     let mut term = ratatui::init();
     let res = run(&mut term, args);
     ratatui::restore();

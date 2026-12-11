@@ -111,6 +111,11 @@ impl Pos {
 }
 
 /// Up/Down/PgUp/PgDn/Home/End/j/k/g/G -> new index.
+/// Typed confirmation: exact match, ignoring surrounding spaces.
+fn typed_ok(input: &str, phrase: &str) -> bool {
+    !phrase.is_empty() && input.trim() == phrase
+}
+
 fn nav(code: KeyCode, cur: usize, page: usize) -> Option<isize> {
     let c = cur as isize;
     let p = page.max(1) as isize;
@@ -204,10 +209,24 @@ pub enum Modal {
         title: String,
         lines: Vec<String>,
         action: Action,
+        /// Dangerous actions: the user must type this exactly (instead of pressing `y`).
+        phrase: Option<String>,
+        input: String,
     },
     Info {
         title: String,
         lines: Vec<String>,
+    },
+    /// Theme picker: moving the cursor applies the theme at once (live preview).
+    ThemePick {
+        sel: usize,
+        original: crate::theme::Theme,
+    },
+    /// Read-only, scrollable details (e.g. `launchctl print`).
+    Detail {
+        title: String,
+        rows: Vec<crate::startup::DRow>,
+        scroll: usize,
     },
 }
 
@@ -302,6 +321,25 @@ impl App {
             title: title.into(),
             lines,
             action,
+            phrase: None,
+            input: String::new(),
+        };
+    }
+
+    /// Like `confirm`, but the user has to type `phrase` (a label, process name...) to proceed.
+    fn confirm_typed(
+        &mut self,
+        title: impl Into<String>,
+        lines: Vec<String>,
+        action: Action,
+        phrase: impl Into<String>,
+    ) {
+        self.modal = Modal::Confirm {
+            title: title.into(),
+            lines,
+            action,
+            phrase: Some(phrase.into()),
+            input: String::new(),
         };
     }
 
@@ -468,6 +506,51 @@ impl App {
                 title,
                 lines,
                 action,
+                phrase: Some(phrase),
+                mut input,
+            } => {
+                match k.code {
+                    KeyCode::Esc => {
+                        self.flash("Cancelled.");
+                        return;
+                    }
+                    KeyCode::Enter if typed_ok(&input, &phrase) => {
+                        self.busy = Some("Working...".into());
+                        self.deferred = Some(action);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.flash(format!(
+                            "Type `{}` exactly to confirm, or Esc to cancel.",
+                            phrase
+                        ));
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.clear()
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.push(c)
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::Confirm {
+                    title,
+                    lines,
+                    action,
+                    phrase: Some(phrase),
+                    input,
+                };
+                return;
+            }
+            Modal::Confirm {
+                title,
+                lines,
+                action,
+                phrase: None,
+                input,
             } => {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.busy = Some("Working...".into());
@@ -477,6 +560,8 @@ impl App {
                         title,
                         lines,
                         action,
+                        phrase: None,
+                        input,
                     };
                 } else {
                     self.flash("Cancelled.");
@@ -484,6 +569,60 @@ impl App {
                 return;
             }
             Modal::Info { .. } => return,
+            Modal::ThemePick { sel, original } => {
+                use crate::theme::{self, ALL};
+                let n = ALL.len();
+                let sel = match k.code {
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        let t = ALL[sel];
+                        theme::set(t);
+                        match theme::save(self.ctx, t) {
+                            Ok(()) => self.flash(format!("Theme: {} (saved)", t.name())),
+                            Err(e) => self.flash(format!("Theme: {} (not saved: {})", t.name(), e)),
+                        }
+                        return;
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => {
+                        theme::set(original);
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => (sel + 1) % n,
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => (sel + n - 1) % n,
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => n - 1,
+                    KeyCode::Char(c @ '1'..='9') => (c as usize - '1' as usize).min(n - 1),
+                    _ => sel,
+                };
+                theme::set(ALL[sel]);
+                self.modal = Modal::ThemePick { sel, original };
+                return;
+            }
+            Modal::Detail {
+                title,
+                rows,
+                scroll,
+            } => {
+                let page = self.page.max(1);
+                let scroll = match k.code {
+                    KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Left
+                    | KeyCode::Backspace
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('h') => return,
+                    KeyCode::Char(' ') => scroll + page,
+                    code => match nav(code, scroll, page) {
+                        Some(n) => n.max(0) as usize, // ui clamps the upper end
+                        None => scroll,
+                    },
+                };
+                self.modal = Modal::Detail {
+                    title,
+                    rows,
+                    scroll,
+                };
+                return;
+            }
             Modal::None => {}
         }
         if self.pv.editing && self.tab == T_PROC {
@@ -509,6 +648,7 @@ impl App {
             KeyCode::BackTab => self.set_tab((self.tab + TABS.len() - 1) % TABS.len()),
             KeyCode::Char('?') => self.help(),
             KeyCode::Char('T') => self.ask_empty_trash(),
+            KeyCode::Char('t') => self.pick_theme(),
             _ => match self.tab {
                 T_DASH => self.key_dash(k),
                 T_CLEAN => self.key_clean(k),
@@ -708,13 +848,14 @@ impl App {
             Some(kb) => hsize_kb(Some(kb)),
             None => "size unknown without Full Disk Access".into(),
         };
-        self.confirm(
+        self.confirm_typed(
             "Empty Trash?",
             vec![
                 format!("Permanently delete everything in the Trash ({}).", size),
                 "This cannot be undone.".into(),
             ],
             Action::EmptyTrash,
+            "empty trash",
         );
     }
 
@@ -780,20 +921,22 @@ impl App {
                         p.user
                     ));
                 }
-                self.confirm(
-                    format!(
-                        "{} process {}?",
-                        if force { "Force kill" } else { "Quit" },
-                        p.pid
-                    ),
-                    lines,
-                    Action::Kill {
-                        pid: p.pid,
-                        name: p.name.clone(),
-                        sig,
-                        sudo,
-                    },
+                let title = format!(
+                    "{} process {}?",
+                    if force { "Force kill" } else { "Quit" },
+                    p.pid
                 );
+                let action = Action::Kill {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    sig,
+                    sudo,
+                };
+                if force || sudo {
+                    self.confirm_typed(title, lines, action, p.name.clone());
+                } else {
+                    self.confirm(title, lines, action);
+                }
             }
             _ => {}
         }
@@ -839,7 +982,15 @@ impl App {
                         .status();
                 }
             }
-            KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('e') => {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                let Some(it) = cur else { return };
+                self.modal = Modal::Detail {
+                    title: it.label.clone(),
+                    rows: it.details(self.uid),
+                    scroll: 0,
+                };
+            }
+            KeyCode::Char(' ') | KeyCode::Char('e') => {
                 let Some(it) = cur else { return };
                 if let Some(why) = startup_refusal(&it) {
                     self.flash(why);
@@ -867,7 +1018,7 @@ impl App {
                     lines.push("System daemon: runs with sudo in the terminal.".into());
                 }
                 let terminal = it.needs_sudo();
-                self.confirm(
+                self.confirm_typed(
                     format!("{} startup item?", verb),
                     lines,
                     Action::Run {
@@ -875,6 +1026,7 @@ impl App {
                         then: Then::RescanStartup,
                         terminal,
                     },
+                    it.label.clone(),
                 );
             }
             KeyCode::Char('d') => {
@@ -897,7 +1049,13 @@ impl App {
                     String::new(),
                     "Undo: Put Back from the Trash, then log out and in.".into(),
                 ];
-                self.confirm("Remove startup item?", lines, Action::RemoveAgent(it));
+                let label = it.label.clone();
+                self.confirm_typed(
+                    "Remove startup item?",
+                    lines,
+                    Action::RemoveAgent(it),
+                    label,
+                );
             }
             _ => {}
         }
@@ -941,15 +1099,17 @@ impl App {
                         ];
                         lines.extend(cmds.iter().map(|c| format!("   $ {}", c.display())));
                         let terminal = cmds.iter().any(|c| c.sudo);
-                        self.confirm(
-                            format!("Fix: {}?", c.name),
-                            lines,
-                            Action::Run {
-                                cmds,
-                                then: Then::Recheck,
-                                terminal,
-                            },
-                        );
+                        let title = format!("Fix: {}?", c.name);
+                        let action = Action::Run {
+                            cmds,
+                            then: Then::Recheck,
+                            terminal,
+                        };
+                        if terminal {
+                            self.confirm_typed(title, lines, action, c.name);
+                        } else {
+                            self.confirm(title, lines, action);
+                        }
                     }
                 }
             }
@@ -987,22 +1147,36 @@ impl App {
                     lines.push(String::new());
                     lines.push("sudo will ask for your password.".into());
                 }
-                self.confirm(
-                    format!("Run: {}?", t.name),
-                    lines,
-                    Action::Run {
-                        cmds: t.cmds,
-                        then: Then::Recheck,
-                        terminal: true,
-                    },
-                );
+                let sudo = t.needs_sudo();
+                let title = format!("Run: {}?", t.name);
+                let action = Action::Run {
+                    cmds: t.cmds,
+                    then: Then::Recheck,
+                    terminal: true,
+                };
+                if sudo {
+                    self.confirm_typed(title, lines, action, t.name);
+                } else {
+                    self.confirm(title, lines, action);
+                }
             }
         }
     }
 
+    fn pick_theme(&mut self) {
+        let cur = crate::theme::current();
+        self.modal = Modal::ThemePick {
+            sel: crate::theme::ALL
+                .iter()
+                .position(|t| *t == cur)
+                .unwrap_or(0),
+            original: cur,
+        };
+    }
+
     fn help(&mut self) {
         let mut lines: Vec<String> = vec![
-            "Global:  1-5 / Tab  switch tab    ?  help    T  empty Trash    q  quit".into(),
+            "Global:  1-5 / Tab  switch tab   t  theme   ?  help   T  empty Trash   q  quit".into(),
             String::new(),
         ];
         let tab: &[&str] = match self.tab {
@@ -1031,7 +1205,7 @@ impl App {
             ],
             T_START => &[
                 "Startup items (launchd):",
-                "  Space/Enter  disable or enable (reversible)    d  remove your own agent",
+                "  Enter  details (launchctl print)   Space  disable/enable (reversible)   d  remove own agent",
                 "  f  filter all/running/problems   o  reveal plist   r  rescan",
                 "  ORPHAN = the program it starts no longer exists (app was deleted).",
                 "  Company-managed security agents can't be changed here.",

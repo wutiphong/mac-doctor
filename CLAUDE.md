@@ -37,6 +37,8 @@ so a fake HOME never sends files to the real user's Trash.
 - `app.rs` - all state + key handling. Approved actions go `Modal::Confirm` -> `deferred`
   (executed after a "Working..." frame) -> optional `terminal_request`.
 - `ui.rs` - ratatui drawing only. 5 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance.
+- `theme.rs` - palettes (dark, light, terminal, claude) + shared styles; `t` opens a picker with live preview, saved in
+  `~/Library/Application Support/mac-doctor/theme`, `--theme` overrides. No colours in `ui.rs`.
 - `safety.rs` - `Ctx` (HOME-derived paths), `can_trash()` (PROTECTED + PROTECTED_TREES,
   parent dirs resolved so symlinked folders can't escape), `move_to_trash()`
   (symlinks via rename only -> `/usr/bin/trash` -> Finder AppleScript -> rename).
@@ -50,6 +52,7 @@ so a fake HOME never sends files to the real user's Trash.
 - `startup.rs` - LaunchAgents (user/global) + LaunchDaemons; disabled state from
   `launchctl print-disabled`, running from `launchctl list` / `launchctl print system`.
   Toggle = `launchctl disable|enable` + `bootout|bootstrap` (reversible). Remove = own agents only.
+  Enter = details view from `launchctl print` (read-only; falls back to the plist if not loaded).
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 

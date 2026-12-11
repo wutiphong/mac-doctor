@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Clear, Gauge, Paragraph, Row, Sparkline, Table, Tabs, Wrap,
@@ -14,40 +14,40 @@ use crate::app::*;
 use crate::cleaner::{Level, PENDING};
 use crate::maint::{Fix, St};
 use crate::metrics::Metrics;
+use crate::startup::{DRow, Tone};
+use crate::theme::{self, panel};
 use crate::util::{fmt_duration, hbytes, hsize_kb};
-
-const ACCENT: Color = Color::Cyan;
 
 fn level_style(l: Level) -> Style {
     match l {
-        Level::Safe => Style::new().fg(Color::Green).bold(),
-        Level::Review => Style::new().fg(Color::Yellow).bold(),
-        Level::Careful => Style::new().fg(Color::Red).bold(),
+        Level::Safe => Style::new().fg(theme::p().ok).bold(),
+        Level::Review => Style::new().fg(theme::p().warn).bold(),
+        Level::Careful => Style::new().fg(theme::p().err).bold(),
         Level::None => Style::new(),
     }
 }
 
 fn st_style(s: St) -> Style {
     match s {
-        St::Ok => Style::new().fg(Color::Green).bold(),
-        St::Info => Style::new().fg(Color::Blue).bold(),
-        St::Warn => Style::new().fg(Color::Yellow).bold(),
-        St::Fail => Style::new().fg(Color::Red).bold(),
+        St::Ok => Style::new().fg(theme::p().ok).bold(),
+        St::Info => Style::new().fg(theme::p().info).bold(),
+        St::Warn => Style::new().fg(theme::p().warn).bold(),
+        St::Fail => Style::new().fg(theme::p().err).bold(),
     }
 }
 
 fn pct_color(p: f64) -> Color {
     if p >= 0.9 {
-        Color::Red
+        theme::p().err
     } else if p >= 0.7 {
-        Color::Yellow
+        theme::p().warn
     } else {
-        Color::Green
+        theme::p().ok
     }
 }
 
 fn highlight() -> Style {
-    Style::new().add_modifier(Modifier::REVERSED)
+    theme::highlight()
 }
 
 fn trunc(s: &str, w: usize) -> String {
@@ -69,6 +69,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
+    f.render_widget(Block::new().style(theme::base()), area);
     let m = app.metrics();
     let [header, tabs, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -80,11 +81,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // header
     let mut spans = vec![
-        Span::styled(
-            " Mac Doctor ",
-            Style::new().bg(ACCENT).fg(Color::Black).bold(),
-        ),
-        Span::raw(format!(" {}  {}  ", m.info.host, m.info.os)),
+        Span::styled(" Mac Doctor ", theme::tab_active()),
+        Span::styled(format!(" {}  {}  ", m.info.host, m.info.os), theme::muted()),
         Span::styled(
             format!("CPU {:>3.0}% ", m.cpu),
             Style::new().fg(pct_color(m.cpu as f64 / 100.0)),
@@ -101,7 +99,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.trashed_kb > 0 {
         spans.push(Span::styled(
             format!(" Moved to Trash: {} ", hsize_kb(Some(app.trashed_kb))),
-            Style::new().fg(ACCENT),
+            Style::new().fg(theme::p().accent),
         ));
     }
     f.render_widget(Line::from(spans), header);
@@ -114,7 +112,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(
         Tabs::new(titles)
             .select(app.tab)
-            .highlight_style(Style::new().bg(ACCENT).fg(Color::Black).bold())
+            .style(theme::tab_idle())
+            .highlight_style(theme::tab_active())
             .divider(" "),
         tabs,
     );
@@ -131,7 +130,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let (text, style) = if let Some(b) = &app.busy {
         (
             format!(" {}", b),
-            Style::new().bg(Color::Yellow).fg(Color::Black).bold(),
+            Style::new()
+                .bg(theme::p().accent)
+                .fg(theme::p().on_fill)
+                .bold(),
         )
     } else if let Some((msg, t)) = app
         .flash
@@ -141,11 +143,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let _ = t;
         (
             format!(" {}", msg),
-            Style::new().bg(Color::Yellow).fg(Color::Black),
+            Style::new().bg(theme::p().warn).fg(theme::p().on_fill),
         )
     } else {
         let hint = match app.tab {
-            T_DASH => " 1-5 tabs  r recheck  T empty Trash  ? help  q quit",
+            T_DASH => " 1-5 tabs  r recheck  t theme  T empty Trash  ? help  q quit",
             T_CLEAN if app.cv.sub == BROWSE => {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
             }
@@ -156,30 +158,262 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 " c/m/p/n sort  / filter  u mine  x quit proc  K force kill  o reveal  ? help"
             }
             T_START => {
-                " Space disable/enable  d remove (own agents)  f filter  o reveal  r rescan  ? help"
+                " Enter details  Space disable/enable  d remove (own agents)  f filter  o reveal  r rescan  ? help"
             }
             _ => " [ ] Health/Tasks  Enter fix/run  r recheck  ? help",
         };
-        (
-            hint.to_string(),
-            Style::new().add_modifier(Modifier::REVERSED),
-        )
+        (hint.to_string(), theme::bar())
     };
     f.render_widget(Paragraph::new(text).style(style), footer);
 
-    draw_modal(f, app, area);
+    if matches!(app.modal, Modal::Detail { .. }) {
+        draw_detail(f, app, area);
+    } else if let Modal::ThemePick { sel, original } = app.modal {
+        draw_theme_pick(f, sel, original, area);
+    } else {
+        draw_modal(f, app, area);
+    }
+}
+
+fn tone_color(t: Tone) -> Color {
+    let p = theme::p();
+    match t {
+        Tone::Normal => p.text,
+        Tone::Muted => p.muted,
+        Tone::Accent => p.accent,
+        Tone::Ok => p.ok,
+        Tone::Warn => p.warn,
+        Tone::Err => p.err,
+    }
+}
+
+/// Split `s` into pieces of at most `w` chars (at least one piece).
+fn chunks(s: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
+    let cs: Vec<char> = s.chars().collect();
+    if cs.is_empty() {
+        return vec![String::new()];
+    }
+    cs.chunks(w).map(|c| c.iter().collect()).collect()
+}
+
+/// Detail rows -> wrapped lines. Keys in a run of rows at the same indent share one column.
+fn detail_lines(rows: &[DRow], width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        match &rows[i] {
+            DRow::Blank => out.push(Line::from("")),
+            DRow::Heading(h) => {
+                out.push(Line::from(Span::styled(
+                    format!(" {} ", h),
+                    theme::tab_active(),
+                )));
+            }
+            DRow::Text { indent, text, tone } => {
+                let style = Style::new().fg(tone_color(*tone));
+                let style = if *tone == Tone::Accent {
+                    style.bold()
+                } else {
+                    style
+                };
+                for (n, c) in chunks(text, width.saturating_sub(indent + 2))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let pad = if n == 0 { *indent } else { indent + 2 };
+                    out.push(Line::from(vec![
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(c, style),
+                    ]));
+                }
+            }
+            DRow::Kv { indent, .. } => {
+                // key column for this run
+                let run_end = rows[i..]
+                    .iter()
+                    .position(|r| !matches!(r, DRow::Kv { indent: j, .. } if j == indent))
+                    .map(|p| i + p)
+                    .unwrap_or(rows.len());
+                let kw = rows[i..run_end]
+                    .iter()
+                    .map(|r| match r {
+                        DRow::Kv { key, .. } => key.chars().count(),
+                        _ => 0,
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .min(28);
+                for r in &rows[i..run_end] {
+                    let DRow::Kv { key, val, tone, .. } = r else {
+                        continue;
+                    };
+                    let key_w = kw.max(key.chars().count());
+                    let prefix = indent + key_w + 2;
+                    let vw = width.saturating_sub(prefix).max(12);
+                    for (n, c) in chunks(val, vw).into_iter().enumerate() {
+                        let left = if n == 0 {
+                            Span::styled(
+                                format!("{}{:<w$}  ", " ".repeat(*indent), key, w = key_w),
+                                theme::muted(),
+                            )
+                        } else {
+                            Span::raw(" ".repeat(prefix))
+                        };
+                        out.push(Line::from(vec![
+                            left,
+                            Span::styled(c, Style::new().fg(tone_color(*tone))),
+                        ]));
+                    }
+                }
+                i = run_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
+    // full width between the header line and the footer, so nothing behind shows through
+    let r = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    let inner_w = r.width.saturating_sub(4) as usize;
+    let inner_h = r.height.saturating_sub(2) as usize;
+    let Modal::Detail {
+        title,
+        rows,
+        scroll,
+    } = &mut app.modal
+    else {
+        return;
+    };
+    let lines = detail_lines(rows, inner_w);
+    let max = lines.len().saturating_sub(inner_h);
+    *scroll = (*scroll).min(max);
+    let pos = format!(
+        " {}-{} of {} ",
+        (*scroll + 1).min(lines.len()),
+        (*scroll + inner_h).min(lines.len()),
+        lines.len()
+    );
+    let title = format!(" {} ", title);
+    let shown: Vec<Line> = lines.into_iter().skip(*scroll).take(inner_h).collect();
+    app.page = inner_h;
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(shown)
+            .block(
+                panel()
+                    .border_style(Style::new().fg(theme::p().accent))
+                    .title(title)
+                    .title_bottom(
+                        Line::from(" Up/Down PgUp/PgDn Home/End scroll   Esc close ")
+                            .style(theme::muted()),
+                    )
+                    .title_bottom(
+                        Line::from(pos)
+                            .alignment(Alignment::Right)
+                            .style(theme::muted()),
+                    )
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
+            )
+            .style(theme::base()),
+        r,
+    );
+}
+
+fn draw_theme_pick(f: &mut Frame, sel: usize, original: theme::Theme, area: Rect) {
+    let p = theme::p();
+    let mut lines = vec![Line::from("")];
+    for (i, t) in theme::ALL.iter().enumerate() {
+        let tp = theme::palette(*t);
+        let on = i == sel;
+        let row = if on { theme::highlight() } else { Style::new() };
+        let mut spans = vec![
+            Span::styled(if on { " > " } else { "   " }, row.fg(p.accent)),
+            Span::styled(format!("{} ", i + 1), row.fg(p.muted)),
+            Span::styled(format!("{:<10}", t.name()), row.fg(p.text).bold()),
+        ];
+        for c in [tp.accent, tp.accent2, tp.ok, tp.warn, tp.err] {
+            spans.push(Span::styled("██", row.fg(c)));
+        }
+        spans.push(Span::styled(format!("  {:<44}", t.desc()), row.fg(p.muted)));
+        spans.push(Span::styled(
+            if *t == original {
+                "(current) "
+            } else {
+                "          "
+            },
+            row.fg(p.muted),
+        ));
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " Up/Down preview   Enter keep   Esc cancel",
+        theme::muted(),
+    )));
+    let w = 88.min(area.width.saturating_sub(4));
+    let h = lines.len() as u16 + 2;
+    let r = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                panel()
+                    .border_style(Style::new().fg(p.accent))
+                    .title(format!(" Theme: {} ", theme::ALL[sel].name())),
+            )
+            .style(Style::new().bg(p.surface).fg(p.text)),
+        r,
+    );
 }
 
 fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     let (title, lines, prompt, color) = match &app.modal {
-        Modal::None => return,
-        Modal::Confirm { title, lines, .. } => (
+        Modal::None | Modal::Detail { .. } | Modal::ThemePick { .. } => return,
+        Modal::Confirm {
+            title,
+            lines,
+            phrase: None,
+            ..
+        } => (
             title,
             lines,
             "[y] Proceed    any other key: Cancel",
-            Color::Blue,
+            theme::p().warn,
         ),
-        Modal::Info { title, lines } => (title, lines, "Press any key", Color::DarkGray),
+        Modal::Confirm {
+            title,
+            lines,
+            phrase: Some(_),
+            ..
+        } => (
+            title,
+            lines,
+            "Enter: confirm    Esc: cancel",
+            theme::p().err,
+        ),
+        Modal::Info { title, lines } => (title, lines, "Press any key", theme::p().accent),
+    };
+    let typed = match &app.modal {
+        Modal::Confirm {
+            phrase: Some(ph),
+            input,
+            ..
+        } => Some((ph.clone(), input.clone())),
+        _ => None,
     };
     let w = (area.width.saturating_sub(4)).min(110);
     let maxl = area.height.saturating_sub(8) as usize;
@@ -188,7 +422,7 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         .take(maxl)
         .map(|l| Line::from(l.as_str()))
         .collect();
-    let h = shown.len() as u16 + 4;
+    let h = shown.len() as u16 + 4 + if typed.is_some() { 3 } else { 0 };
     let r = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -198,16 +432,39 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Clear, r);
     let mut text = shown;
     text.push(Line::from(""));
-    text.push(Line::from(Span::styled(prompt, Style::new().bold())));
+    if let Some((ph, input)) = &typed {
+        let p = theme::p();
+        text.push(Line::from(vec![
+            Span::raw("Type "),
+            Span::styled(ph.clone(), Style::new().fg(p.warn).bold()),
+            Span::raw(" to confirm:"),
+        ]));
+        let ok = input.trim() == ph;
+        text.push(Line::from(vec![
+            Span::styled("> ", Style::new().fg(p.muted)),
+            Span::styled(
+                input.clone(),
+                Style::new().fg(if ok { p.ok } else { p.text }).bold(),
+            ),
+            Span::styled("_", Style::new().fg(p.accent)),
+            Span::styled(if ok { "   matches" } else { "" }, Style::new().fg(p.ok)),
+        ]));
+        text.push(Line::from(""));
+    }
+    text.push(Line::from(Span::styled(
+        prompt,
+        Style::new().fg(color).bold(),
+    )));
     f.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .block(
-                Block::bordered()
+                panel()
+                    .border_style(Style::new().fg(color))
                     .title(format!(" {} ", title))
-                    .title_style(Style::new().bold()),
+                    .title_style(Style::new().fg(color).bold()),
             )
-            .style(Style::new().bg(color).fg(Color::White)),
+            .style(Style::new().bg(theme::p().surface).fg(theme::p().text)),
         r,
     );
 }
@@ -234,7 +491,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     let i = &m.info;
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!("{:<9}", k), Style::new().fg(ACCENT)),
+            Span::styled(format!("{:<9}", k), Style::new().fg(theme::p().label)),
             Span::raw(v),
         ])
     };
@@ -252,10 +509,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
         ),
         kv("Host", i.host.clone()),
     ];
-    f.render_widget(
-        Paragraph::new(sys).block(Block::bordered().title(" System ")),
-        sys_a,
-    );
+    f.render_widget(Paragraph::new(sys).block(panel().title(" System ")), sys_a);
 
     let mut pow = Vec::new();
     match &m.battery {
@@ -285,7 +539,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
         checks.iter().filter(|c| c.status == St::Warn).count(),
     );
     let health = if checks.is_empty() {
-        Span::styled("checking...", Style::new().fg(Color::DarkGray))
+        Span::styled("checking...", Style::new().fg(theme::p().muted))
     } else if fails + warns == 0 {
         Span::styled(format!("all {} checks OK", checks.len()), st_style(St::Ok))
     } else {
@@ -295,11 +549,14 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
         )
     };
     pow.push(Line::from(vec![
-        Span::styled(format!("{:<9}", "Health"), Style::new().fg(ACCENT)),
+        Span::styled(
+            format!("{:<9}", "Health"),
+            Style::new().fg(theme::p().label),
+        ),
         health,
     ]));
     f.render_widget(
-        Paragraph::new(pow).block(Block::bordered().title(" Power & health ")),
+        Paragraph::new(pow).block(panel().title(" Power & health ")),
         pow_a,
     );
 
@@ -309,7 +566,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     let w = cpu_a.width.saturating_sub(2) as usize;
     f.render_widget(
         Sparkline::default()
-            .block(Block::bordered().title(format!(" CPU {:.0}%  (load {:.2}) ", m.cpu, m.load[0])))
+            .block(panel().title(format!(" CPU {:.0}%  (load {:.2}) ", m.cpu, m.load[0])))
             .data(last_n(&m.cpu_hist, w))
             .max(100)
             .style(Style::new().fg(pct_color(m.cpu as f64 / 100.0))),
@@ -317,7 +574,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     );
     f.render_widget(
         Sparkline::default()
-            .block(Block::bordered().title(format!(
+            .block(panel().title(format!(
                 " Memory {} / {}  pressure {} ",
                 hbytes(m.mem_used),
                 hbytes(m.mem_total),
@@ -326,9 +583,9 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
             .data(last_n(&m.mem_hist, w))
             .max(100)
             .style(Style::new().fg(match m.pressure {
-                4 => Color::Red,
-                2 => Color::Yellow,
-                _ => Color::Magenta,
+                4 => theme::p().err,
+                2 => theme::p().warn,
+                _ => theme::p().accent2,
             })),
         mem_a,
     );
@@ -367,7 +624,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
         lines.push(Line::from(format!("... {} cores", m.per_core.len())));
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Cores ")),
+        Paragraph::new(lines).block(panel().title(" Cores ")),
         core_a,
     );
 
@@ -376,23 +633,23 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     f.render_widget(
         Sparkline::default()
             .block(
-                Block::new()
+                panel()
                     .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
                     .title(format!(" Net down {}/s ", hbytes(m.rx_rate))),
             )
             .data(last_n(&m.rx_hist, nw))
-            .style(Style::new().fg(Color::Green)),
+            .style(Style::new().fg(theme::p().ok)),
         rx_a,
     );
     f.render_widget(
         Sparkline::default()
             .block(
-                Block::new()
+                panel()
                     .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
                     .title(format!(" up {}/s ", hbytes(m.tx_rate))),
             )
             .data(last_n(&m.tx_hist, nw))
-            .style(Style::new().fg(Color::Blue)),
+            .style(Style::new().fg(theme::p().info)),
         tx_a,
     );
 
@@ -400,8 +657,8 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     let du = m.disk_used_pct();
     f.render_widget(
         Gauge::default()
-            .block(Block::bordered().title(" Disk (Data volume) "))
-            .gauge_style(Style::new().fg(pct_color(du)))
+            .block(panel().title(" Disk (Data volume) "))
+            .gauge_style(Style::new().fg(pct_color(du)).bg(theme::track()))
             .ratio(du.clamp(0.0, 1.0))
             .label(format!(
                 "{} free of {}",
@@ -417,8 +674,8 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     };
     f.render_widget(
         Gauge::default()
-            .block(Block::bordered().title(" Swap "))
-            .gauge_style(Style::new().fg(pct_color(sw)))
+            .block(panel().title(" Swap "))
+            .gauge_style(Style::new().fg(pct_color(sw)).bg(theme::track()))
             .ratio(sw.clamp(0.0, 1.0))
             .label(format!(
                 "{} / {}",
@@ -456,8 +713,8 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
                 Constraint::Fill(1),
             ],
         )
-        .header(Row::new(vec!["PID", "CPU%", "MEM", "NAME"]).style(Style::new().fg(ACCENT).bold()))
-        .block(Block::bordered().title(" Top processes (3 for all) ")),
+        .header(Row::new(vec!["PID", "CPU%", "MEM", "NAME"]).style(theme::header()))
+        .block(panel().title(" Top processes (3 for all) ")),
         tp_a,
     );
     let wl: Vec<Line> = if checks.is_empty() {
@@ -484,7 +741,7 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     f.render_widget(
         Paragraph::new(wl)
             .wrap(Wrap { trim: true })
-            .block(Block::bordered().title(" Attention (5 to fix) ")),
+            .block(panel().title(" Attention (5 to fix) ")),
         warn_a,
     );
 }
@@ -509,9 +766,9 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             continue;
         }
         let st = if i == app.cv.sub {
-            Style::new().add_modifier(Modifier::REVERSED)
+            theme::tab_active()
         } else {
-            Style::new().fg(Color::DarkGray)
+            theme::tab_idle()
         };
         spans.push(Span::styled(format!(" {} ", s), st));
         spans.push(Span::raw(" "));
@@ -527,7 +784,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     };
     spans.push(Span::styled(
         format!("  {}", status),
-        Style::new().fg(ACCENT),
+        Style::new().fg(theme::p().accent),
     ));
     f.render_widget(Line::from(spans), subs_a);
 
@@ -578,7 +835,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(it.level().as_str(), level_style(it.level())),
                 Span::raw(format!("{:>10}", hsize_kb(it.kb()))),
                 Span::raw(it.label.clone()),
-                Span::styled(info, Style::new().fg(Color::DarkGray)),
+                Span::styled(info, Style::new().fg(theme::p().muted)),
             ])
             .style(st)
         })
@@ -598,15 +855,14 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(18),
         ],
     )
-    .header(
-        Row::new(vec!["", "LEVEL", "      SIZE", "ITEM", ""]).style(Style::new().fg(ACCENT).bold()),
-    )
+    .header(Row::new(vec!["", "LEVEL", "      SIZE", "ITEM", ""]).style(theme::header()))
     .block(
-        Block::bordered()
+        panel()
             .title(title)
             .title_bottom(Line::from(count).alignment(Alignment::Right)),
     )
-    .row_highlight_style(highlight());
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
     f.render_stateful_widget(table, list_a, &mut pos.state);
     if empty {
         let msg = if !app.scanner.is_done() {
@@ -615,7 +871,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             "(nothing here - try f to change the filter)"
         };
         f.render_widget(
-            Paragraph::new(msg).style(Style::new().fg(Color::DarkGray)),
+            Paragraph::new(msg).style(Style::new().fg(theme::p().muted)),
             Rect {
                 x: list_a.x + 4,
                 y: list_a.y + 3,
@@ -632,7 +888,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(it) = cur.map(|i| &vis[i]) {
         det.push(Line::from(Span::styled(
             format!("Path: {}", app.ctx.tilde(&it.path)),
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(theme::p().muted),
         )));
         let mut d = it.describe(app.ctx);
         if !it.note.is_empty() {
@@ -679,7 +935,7 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
     f.render_widget(
         Line::from(vec![
             Span::raw(format!(" {} processes   sort: ", m.procs.len())),
-            Span::styled(sort, Style::new().fg(ACCENT).bold()),
+            Span::styled(sort, theme::header()),
             Span::raw("   filter: "),
             Span::styled(
                 if filter.is_empty() {
@@ -687,7 +943,7 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
                 } else {
                     filter
                 },
-                Style::new().fg(Color::Yellow),
+                Style::new().fg(theme::p().warn),
             ),
             Span::raw(if app.pv.mine_only {
                 "   [only mine]"
@@ -706,16 +962,16 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
         .iter()
         .map(|p| {
             let cpu_style = if p.cpu >= 80.0 {
-                Style::new().fg(Color::Red)
+                Style::new().fg(theme::p().err)
             } else if p.cpu >= 25.0 {
-                Style::new().fg(Color::Yellow)
+                Style::new().fg(theme::p().warn)
             } else {
                 Style::new()
             };
             let mem_style = if p.mem * 10 >= total_mem {
-                Style::new().fg(Color::Red)
+                Style::new().fg(theme::p().err)
             } else if p.mem * 33 >= total_mem {
-                Style::new().fg(Color::Yellow)
+                Style::new().fg(theme::p().warn)
             } else {
                 Style::new()
             };
@@ -726,7 +982,7 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
                 Span::styled(format!("{:>9}", hbytes(p.mem)), mem_style),
                 Span::raw(format!("{:>8}", fmt_duration(p.run_time))),
                 Span::raw(p.name.clone()),
-                Span::styled(p.cmd.clone(), Style::new().fg(Color::DarkGray)),
+                Span::styled(p.cmd.clone(), Style::new().fg(theme::p().muted)),
             ])
         })
         .collect();
@@ -752,10 +1008,11 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
             "NAME",
             "COMMAND",
         ])
-        .style(Style::new().fg(ACCENT).bold()),
+        .style(theme::header()),
     )
-    .block(Block::bordered())
-    .row_highlight_style(highlight());
+    .block(panel())
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
     f.render_stateful_widget(table, list_a, &mut app.pv.pos.state);
     let det = cur
         .map(|i| {
@@ -763,7 +1020,7 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
             vec![
                 Line::from(Span::styled(
                     (if p.exe.is_empty() { &p.cmd } else { &p.exe }).to_string(),
-                    Style::new().fg(Color::DarkGray),
+                    Style::new().fg(theme::p().muted),
                 )),
                 Line::from(format!(
                     "pid {}  parent {}  user {}  cpu {:.1}%  mem {}",
@@ -795,11 +1052,11 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(
         Line::from(vec![
             Span::raw(format!(" {} launch agents/daemons   filter: ", all.len())),
-            Span::styled(START_FILTERS[app.sv.filter], Style::new().fg(ACCENT).bold()),
+            Span::styled(START_FILTERS[app.sv.filter], theme::header()),
             Span::raw(format!("   orphaned: {}", orphans)),
             Span::styled(
                 if loading { "   scanning..." } else { "" },
-                Style::new().fg(ACCENT),
+                Style::new().fg(theme::p().accent),
             ),
         ]),
         bar_a,
@@ -811,19 +1068,22 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|it| {
             let st = match it.status() {
-                "running" => Style::new().fg(Color::Green),
-                "disabled" => Style::new().fg(Color::DarkGray),
+                "running" => Style::new().fg(theme::p().ok),
+                "disabled" => Style::new().fg(theme::p().muted),
                 _ => Style::new(),
             };
             let mut flags = Vec::new();
             if it.managed {
                 flags.push(Span::styled(
                     "MANAGED ",
-                    Style::new().fg(Color::Magenta).bold(),
+                    Style::new().fg(theme::p().accent2).bold(),
                 ));
             }
             if it.orphaned() {
-                flags.push(Span::styled("ORPHAN ", Style::new().fg(Color::Red).bold()));
+                flags.push(Span::styled(
+                    "ORPHAN ",
+                    Style::new().fg(theme::p().err).bold(),
+                ));
             }
             if it.run_at_load {
                 flags.push(Span::raw("atload "));
@@ -838,7 +1098,7 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
                 Line::from(flags),
                 Line::from(Span::styled(
                     it.program.clone(),
-                    Style::new().fg(Color::DarkGray),
+                    Style::new().fg(theme::p().muted),
                 )),
             ])
         })
@@ -853,12 +1113,10 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Fill(1),
         ],
     )
-    .header(
-        Row::new(vec!["STATUS", "SCOPE", "LABEL", "FLAGS", "PROGRAM"])
-            .style(Style::new().fg(ACCENT).bold()),
-    )
-    .block(Block::bordered())
-    .row_highlight_style(highlight());
+    .header(Row::new(vec!["STATUS", "SCOPE", "LABEL", "FLAGS", "PROGRAM"]).style(theme::header()))
+    .block(panel())
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
     f.render_stateful_widget(table, list_a, &mut app.sv.pos.state);
     let det = cur
         .map(|i| {
@@ -873,7 +1131,7 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
                 "Runs at login. Disable if you don't need the app's background helper.".to_string()
             };
             vec![
-                Line::from(Span::styled(format!("Plist: {}", app.ctx.tilde(&it.plist)), Style::new().fg(Color::DarkGray))),
+                Line::from(Span::styled(format!("Plist: {}", app.ctx.tilde(&it.plist)), Style::new().fg(theme::p().muted))),
                 Line::from(format!("Program: {}", if it.program.is_empty() { "?" } else { &it.program })),
                 Line::from(action),
             ]
@@ -898,15 +1156,18 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
     let mut spans = Vec::new();
     for (i, s) in ["Health checks", "Tasks"].iter().enumerate() {
         let st = if i == app.mv.sub {
-            Style::new().add_modifier(Modifier::REVERSED)
+            theme::tab_active()
         } else {
-            Style::new().fg(Color::DarkGray)
+            theme::tab_idle()
         };
         spans.push(Span::styled(format!(" {} ", s), st));
         spans.push(Span::raw(" "));
     }
     if running {
-        spans.push(Span::styled("  running checks...", Style::new().fg(ACCENT)));
+        spans.push(Span::styled(
+            "  running checks...",
+            Style::new().fg(theme::p().accent),
+        ));
     }
     f.render_widget(Line::from(spans), subs_a);
     app.page = list_a.height.saturating_sub(3) as usize;
@@ -926,7 +1187,7 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(c.status.as_str(), st_style(c.status)),
                     Span::raw(c.name),
                     Span::raw(c.detail.clone()),
-                    Span::styled(fix, Style::new().fg(ACCENT)),
+                    Span::styled(fix, Style::new().fg(theme::p().accent)),
                 ])
             })
             .collect();
@@ -939,9 +1200,10 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                 Constraint::Length(4),
             ],
         )
-        .header(Row::new(vec!["", "CHECK", "RESULT", ""]).style(Style::new().fg(ACCENT).bold()))
-        .block(Block::bordered())
-        .row_highlight_style(highlight());
+        .header(Row::new(vec!["", "CHECK", "RESULT", ""]).style(theme::header()))
+        .block(panel())
+        .row_highlight_style(highlight())
+        .highlight_symbol(theme::sel_symbol());
         f.render_stateful_widget(table, list_a, &mut app.mv.pos_h.state);
         let det: Vec<Line> = match cur.map(|i| &list[i]) {
             Some(c) => {
@@ -959,7 +1221,7 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                 };
                 vec![
                     Line::from(format!("{}: {}", c.name, c.detail)),
-                    Line::from(Span::styled(fix, Style::new().fg(ACCENT))),
+                    Line::from(Span::styled(fix, Style::new().fg(theme::p().accent))),
                 ]
             }
             None => vec![Line::from(if running { "Running checks..." } else { "" })],
@@ -977,14 +1239,14 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                 Row::new(vec![
                     Span::styled(
                         if t.needs_sudo() { "sudo" } else { "" },
-                        Style::new().fg(Color::Yellow),
+                        Style::new().fg(theme::p().warn),
                     ),
                     Span::styled(
                         t.name,
                         if avail {
                             Style::new()
                         } else {
-                            Style::new().fg(Color::DarkGray)
+                            Style::new().fg(theme::p().muted)
                         },
                     ),
                     Span::styled(
@@ -993,7 +1255,7 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                         } else {
                             "(not installed)".into()
                         },
-                        Style::new().fg(Color::DarkGray),
+                        Style::new().fg(theme::p().muted),
                     ),
                 ])
             })
@@ -1006,9 +1268,10 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                 Constraint::Fill(1),
             ],
         )
-        .header(Row::new(vec!["", "TASK", "WHAT IT DOES"]).style(Style::new().fg(ACCENT).bold()))
-        .block(Block::bordered())
-        .row_highlight_style(highlight());
+        .header(Row::new(vec!["", "TASK", "WHAT IT DOES"]).style(theme::header()))
+        .block(panel())
+        .row_highlight_style(highlight())
+        .highlight_symbol(theme::sel_symbol());
         f.render_stateful_widget(table, list_a, &mut app.mv.pos_t.state);
         let det: Vec<Line> = cur
             .map(|i| {
@@ -1017,7 +1280,7 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
                 for c in t.cmds.iter().take(3) {
                     v.push(Line::from(Span::styled(
                         format!("  $ {}", c.display()),
-                        Style::new().fg(Color::DarkGray),
+                        Style::new().fg(theme::p().muted),
                     )));
                 }
                 v
