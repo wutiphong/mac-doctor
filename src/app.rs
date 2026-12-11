@@ -541,9 +541,17 @@ impl App {
             return;
         }
         match k.code {
-            KeyCode::Char('[') | KeyCode::Char(']') => {
+            // Left/Right switch views like [ ]; inside Browse they stay folder open/back.
+            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Left | KeyCode::Right
+                if self.cv.sub != BROWSE
+                    || matches!(k.code, KeyCode::Char('[') | KeyCode::Char(']')) =>
+            {
                 let n = SUBS.len() as isize;
-                let d = if k.code == KeyCode::Char(']') { 1 } else { -1 };
+                let d = if matches!(k.code, KeyCode::Char(']') | KeyCode::Right) {
+                    1
+                } else {
+                    -1
+                };
                 let mut s = (self.cv.sub as isize + d).rem_euclid(n) as usize;
                 if s == BROWSE && self.cv.stack.is_empty() {
                     s = (s as isize + d).rem_euclid(n) as usize;
@@ -1005,9 +1013,9 @@ impl App {
             ],
             T_CLEAN => &[
                 "Cleaner:",
-                "  [ ]  switch view (Candidates, Projects, Large files, Downloads, Apps, Browse)",
+                "  [ ] or Left/Right  switch view (Candidates, Projects, Large, Downloads, Apps, Browse)",
                 "  Up/Down j/k  move        Space  select        a  select all SAFE in view",
-                "  Enter/Right  open folder Left/Esc  back       n  clear selection",
+                "  Enter  open folder   Esc/Bksp  back   (in Browse: Right open, Left back)   n  clear",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
                 "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
                 "",

@@ -146,8 +146,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         let hint = match app.tab {
             T_DASH => " 1-5 tabs  r recheck  T empty Trash  ? help  q quit",
+            T_CLEAN if app.cv.sub == BROWSE => {
+                " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
+            }
             T_CLEAN => {
-                " Space select  a all SAFE  d clean  Enter open  <- back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
+                " Space select  a all SAFE  d clean  Enter open  <-/-> view  f filter  s sort  o Finder  T empty Trash  ? help"
             }
             T_PROC => {
                 " c/m/p/n sort  / filter  u mine  x quit proc  K force kill  o reveal  ? help"
