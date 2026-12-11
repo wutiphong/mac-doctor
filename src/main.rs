@@ -1,0 +1,136 @@
+mod app;
+mod cleaner;
+mod maint;
+mod managed;
+mod metrics;
+mod safety;
+mod startup;
+mod ui;
+mod util;
+
+use std::io::{IsTerminal, Write};
+use std::time::Duration;
+
+use clap::Parser;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::{cursor, execute, terminal};
+
+use crate::util::Cmd;
+
+#[derive(Parser, Clone, Debug)]
+#[command(
+    name = "mac-doctor",
+    version,
+    about = "macOS system doctor: resources, disk cleanup, processes, startup items, maintenance"
+)]
+pub struct Args {
+    /// Hide cleaner candidates smaller than this (MB)
+    #[arg(long, default_value_t = 100)]
+    pub min_mb: u64,
+    /// Age in days counted as old / inactive
+    #[arg(long, default_value_t = 90)]
+    pub days: u64,
+    /// Large-file threshold (MB)
+    #[arg(long, default_value_t = 1024)]
+    pub large_mb: u64,
+    /// Skip the large-file and application scans
+    #[arg(long)]
+    pub quick: bool,
+    /// Print a one-shot system + health report and exit (no TUI)
+    #[arg(long)]
+    pub report: bool,
+}
+
+/// Leave the TUI, run commands with the real terminal (so sudo can prompt), come back.
+fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<()> {
+    terminal::disable_raw_mode()?;
+    execute!(
+        std::io::stdout(),
+        terminal::LeaveAlternateScreen,
+        cursor::Show
+    )?;
+    for c in cmds {
+        println!("\n\x1b[1;34m==> {}\x1b[0m\n$ {}", c.label, c.display());
+        let argv = c.full_argv();
+        match std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => println!(
+                "\x1b[33m(exit status {})\x1b[0m",
+                s.code().map(|c| c.to_string()).unwrap_or("signal".into())
+            ),
+            Err(e) => println!("\x1b[31mcould not run: {}\x1b[0m", e),
+        }
+    }
+    print!("\nPress Enter to return to Mac Doctor...");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    execute!(
+        std::io::stdout(),
+        terminal::EnterAlternateScreen,
+        cursor::Hide
+    )?;
+    terminal::enable_raw_mode()?;
+    term.clear()?;
+    Ok(())
+}
+
+fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
+    let mut app = app::App::new(args);
+    loop {
+        term.draw(|f| ui::draw(f, &mut app))?;
+        if let Some(action) = app.deferred.take() {
+            app.execute(action);
+            app.busy = None;
+            continue;
+        }
+        if let Some((cmds, then)) = app.terminal_request.take() {
+            run_in_terminal(term, &cmds)?;
+            app.after(then);
+            continue;
+        }
+        if app.quit {
+            break;
+        }
+        if event::poll(Duration::from_millis(250))?
+            && let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+        {
+            app.on_key(k);
+        }
+    }
+    Ok(app.trashed_kb)
+}
+
+fn main() {
+    let args = Args::parse();
+    if !cfg!(target_os = "macos") {
+        eprintln!("mac-doctor is for macOS only.");
+        std::process::exit(1);
+    }
+    if args.report {
+        maint::print_report(safety::ctx());
+        return;
+    }
+    if !std::io::stdout().is_terminal() {
+        eprintln!("Run this in a terminal (or use --report).");
+        std::process::exit(1);
+    }
+    let mut term = ratatui::init();
+    let res = run(&mut term, args);
+    ratatui::restore();
+    match res {
+        Ok(kb) if kb > 0 => println!(
+            "Moved {} to Trash this session. Empty the Trash to free the space.",
+            util::hsize_kb(Some(kb))
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("error: {:#}", e),
+    }
+    // don't wait for background scans
+    std::process::exit(0);
+}

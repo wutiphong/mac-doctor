@@ -1,0 +1,1217 @@
+//! Application state and key handling. Drawing lives in ui.rs.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
+
+use crate::Args;
+use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
+use crate::maint::{self, Checks, Fix, Task};
+use crate::managed;
+use crate::metrics::{self, Metrics, ProcInfo};
+use crate::safety::{self, Ctx};
+use crate::startup::{self, Scope, StartupItem};
+use crate::util::{self, Cmd, hsize_kb};
+
+pub const TABS: [&str; 5] = [
+    "Dashboard",
+    "Cleaner",
+    "Processes",
+    "Startup",
+    "Maintenance",
+];
+pub const T_DASH: usize = 0;
+pub const T_CLEAN: usize = 1;
+pub const T_PROC: usize = 2;
+pub const T_START: usize = 3;
+
+pub const SUBS: [&str; 6] = [
+    "Candidates",
+    "Projects",
+    "Large files",
+    "Downloads",
+    "Apps",
+    "Browse",
+];
+pub const BROWSE: usize = 5;
+pub const FILTERS: [Option<Level>; 4] = [
+    None,
+    Some(Level::Safe),
+    Some(Level::Review),
+    Some(Level::Careful),
+];
+pub const SORTS: [&str; 3] = ["size", "name", "level"];
+
+/// Never signal these: the Mac logs out, hangs or reboots.
+const CRITICAL_PROCS: &[&str] = &[
+    "kernel_task",
+    "launchd",
+    "WindowServer",
+    "loginwindow",
+    "logd",
+    "opendirectoryd",
+    "securityd",
+    "configd",
+    "notifyd",
+    "diskarbitrationd",
+    "coreservicesd",
+    "UserEventAgent",
+    "syslogd",
+    "fseventsd",
+    "mds",
+    "powerd",
+    "distnoted",
+    "cfprefsd",
+    "trustd",
+    "tccd",
+    "syspolicyd",
+    "endpointsecurityd",
+    "sandboxd",
+    "kextd",
+    "watchdogd",
+    "runningboardd",
+];
+
+/// Cursor that follows an item (by key) while the list re-sorts underneath it.
+#[derive(Default)]
+pub struct Pos {
+    pub state: TableState,
+    pub key: Option<String>,
+}
+
+impl Pos {
+    pub fn sync(&mut self, keys: &[String]) -> Option<usize> {
+        if keys.is_empty() {
+            self.state.select(None);
+            return None;
+        }
+        let idx = self
+            .key
+            .as_ref()
+            .and_then(|k| keys.iter().position(|x| x == k))
+            .unwrap_or_else(|| self.state.selected().unwrap_or(0).min(keys.len() - 1));
+        self.state.select(Some(idx));
+        // follow an item only after the user has moved to it; until then stay at the top
+        if self.key.is_some() {
+            self.key = Some(keys[idx].clone());
+        }
+        Some(idx)
+    }
+    pub fn set(&mut self, idx: isize, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let i = idx.clamp(0, keys.len() as isize - 1) as usize;
+        self.state.select(Some(i));
+        self.key = Some(keys[i].clone());
+    }
+}
+
+/// Up/Down/PgUp/PgDn/Home/End/j/k/g/G -> new index.
+fn nav(code: KeyCode, cur: usize, page: usize) -> Option<isize> {
+    let c = cur as isize;
+    let p = page.max(1) as isize;
+    Some(match code {
+        KeyCode::Down | KeyCode::Char('j') => c + 1,
+        KeyCode::Up | KeyCode::Char('k') => c - 1,
+        KeyCode::PageDown => c + p,
+        KeyCode::PageUp => c - p,
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        KeyCode::End | KeyCode::Char('G') => isize::MAX / 2,
+        _ => return None,
+    })
+}
+
+pub struct BrowseLevel {
+    pub path: String,
+    pub items: Vec<Arc<Item>>,
+    pub pos: Pos,
+}
+
+pub struct CleanerView {
+    pub sub: usize,
+    pub pos: [Pos; 5],
+    pub stack: Vec<BrowseLevel>,
+    pub prev_sub: Option<usize>,
+    pub filter: usize,
+    pub sort: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcSort {
+    Cpu,
+    Mem,
+    Pid,
+    Name,
+}
+
+pub struct ProcView {
+    pub sort: ProcSort,
+    pub filter: String,
+    pub editing: bool,
+    pub mine_only: bool,
+    pub pos: Pos,
+}
+
+pub const START_FILTERS: [&str; 3] = ["all", "running", "problems"];
+
+pub struct StartupView {
+    pub items: Arc<Mutex<Vec<StartupItem>>>,
+    pub loading: Arc<AtomicBool>,
+    pub started: bool,
+    pub filter: usize,
+    pub pos: Pos,
+}
+
+pub struct MaintView {
+    pub sub: usize,
+    pub pos_h: Pos,
+    pub pos_t: Pos,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Clone)]
+pub enum Then {
+    Nothing,
+    RescanStartup,
+    Recheck,
+    Remeasure(Vec<Arc<Item>>),
+}
+
+pub enum Action {
+    Clean(Plan),
+    EmptyTrash,
+    Kill {
+        pid: u32,
+        name: String,
+        sig: i32,
+        sudo: bool,
+    },
+    Run {
+        cmds: Vec<Cmd>,
+        then: Then,
+        terminal: bool,
+    },
+    RemoveAgent(StartupItem),
+}
+
+pub enum Modal {
+    None,
+    Confirm {
+        title: String,
+        lines: Vec<String>,
+        action: Action,
+    },
+    Info {
+        title: String,
+        lines: Vec<String>,
+    },
+}
+
+pub struct App {
+    pub args: Args,
+    pub ctx: &'static Ctx,
+    pub uid: u32,
+    pub tab: usize,
+    pub metrics: Arc<Mutex<Metrics>>,
+    pub scanner: Scanner,
+    pub cv: CleanerView,
+    pub pv: ProcView,
+    pub sv: StartupView,
+    pub mv: MaintView,
+    pub checks: Checks,
+    pub modal: Modal,
+    pub flash: Option<(String, Instant)>,
+    pub busy: Option<String>,
+    pub deferred: Option<Action>,
+    pub terminal_request: Option<(Vec<Cmd>, Then)>,
+    pub quit: bool,
+    pub trashed_kb: u64,
+    /// rows visible in the current list (set while drawing), for PgUp/PgDn
+    pub page: usize,
+}
+
+impl App {
+    pub fn new(args: Args) -> App {
+        let ctx = safety::ctx();
+        let uid = unsafe { libc::getuid() };
+        let metrics = metrics::spawn();
+        let checks = Checks::new();
+        checks.refresh(ctx, metrics.clone(), uid);
+        let opts = cleaner::Opts {
+            days: args.days,
+            large_mb: args.large_mb,
+            quick: args.quick,
+        };
+        App {
+            ctx,
+            uid,
+            tab: T_DASH,
+            scanner: Scanner::new(opts),
+            cv: CleanerView {
+                sub: 0,
+                pos: Default::default(),
+                stack: vec![],
+                prev_sub: None,
+                filter: 0,
+                sort: 0,
+            },
+            pv: ProcView {
+                sort: ProcSort::Cpu,
+                filter: String::new(),
+                editing: false,
+                mine_only: false,
+                pos: Pos::default(),
+            },
+            sv: StartupView {
+                items: Default::default(),
+                loading: Default::default(),
+                started: false,
+                filter: 0,
+                pos: Pos::default(),
+            },
+            mv: MaintView {
+                sub: 0,
+                pos_h: Pos::default(),
+                pos_t: Pos::default(),
+                tasks: maint::tasks(),
+            },
+            checks,
+            metrics,
+            modal: Modal::None,
+            flash: None,
+            busy: None,
+            deferred: None,
+            terminal_request: None,
+            quit: false,
+            trashed_kb: 0,
+            page: 10,
+            args,
+        }
+    }
+
+    pub fn flash(&mut self, s: impl Into<String>) {
+        self.flash = Some((s.into(), Instant::now()));
+    }
+
+    fn confirm(&mut self, title: impl Into<String>, lines: Vec<String>, action: Action) {
+        self.modal = Modal::Confirm {
+            title: title.into(),
+            lines,
+            action,
+        };
+    }
+
+    fn info(&mut self, title: impl Into<String>, lines: Vec<String>) {
+        self.modal = Modal::Info {
+            title: title.into(),
+            lines,
+        };
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.lock().unwrap().clone()
+    }
+
+    pub fn set_tab(&mut self, t: usize) {
+        self.tab = t;
+        match t {
+            T_CLEAN => self.scanner.start(self.ctx),
+            T_START if !self.sv.started => self.rescan_startup(),
+            _ => {}
+        }
+    }
+
+    pub fn rescan_startup(&mut self) {
+        self.sv.started = true;
+        if self.sv.loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (items, loading, ctx, uid) = (
+            self.sv.items.clone(),
+            self.sv.loading.clone(),
+            self.ctx,
+            self.uid,
+        );
+        std::thread::spawn(move || {
+            let r = startup::scan(ctx, uid);
+            *items.lock().unwrap() = r;
+            loading.store(false, Ordering::SeqCst);
+        });
+    }
+
+    // ------------------------------------------------------------ cleaner data
+
+    pub fn clean_visible(&self) -> Vec<Arc<Item>> {
+        let (items, minkb): (Vec<Arc<Item>>, u64) = if self.cv.sub == BROWSE {
+            (
+                self.cv
+                    .stack
+                    .last()
+                    .map(|b| b.items.clone())
+                    .unwrap_or_default(),
+                0,
+            )
+        } else {
+            let list = self.scanner.lists()[self.cv.sub].lock().unwrap().clone();
+            let minkb = match self.cv.sub {
+                0 => self.args.min_mb * 1024,
+                1 => 10 * 1024,
+                _ => 0,
+            };
+            (list, minkb)
+        };
+        let lvl = FILTERS[self.cv.filter];
+        let mut out: Vec<Arc<Item>> = items
+            .into_iter()
+            .filter(|it| {
+                !it.gone()
+                    && it.kb().is_none_or(|k| k >= minkb)
+                    && lvl.is_none_or(|l| it.level() == l)
+            })
+            .collect();
+        match SORTS[self.cv.sort] {
+            "size" => {
+                out.sort_by_key(|i| std::cmp::Reverse(i.kb().map(|k| k as i128).unwrap_or(-1)))
+            }
+            "name" => out.sort_by_key(|i| i.label.to_lowercase()),
+            _ => out.sort_by_key(|i| (i.level(), std::cmp::Reverse(i.kb().unwrap_or(0)))),
+        }
+        out
+    }
+
+    fn all_items(&self) -> Vec<Arc<Item>> {
+        let mut v = Vec::new();
+        for l in self.scanner.lists() {
+            v.extend(l.lock().unwrap().iter().cloned());
+        }
+        for b in &self.cv.stack {
+            v.extend(b.items.iter().cloned());
+        }
+        v
+    }
+
+    pub fn selected_items(&self) -> Vec<Arc<Item>> {
+        let mut seen = std::collections::HashSet::new();
+        self.all_items()
+            .into_iter()
+            .filter(|it| it.selected() && !it.gone() && seen.insert(it.path.clone()))
+            .collect()
+    }
+
+    pub fn clean_pos(&mut self) -> &mut Pos {
+        if self.cv.sub == BROWSE {
+            &mut self.cv.stack.last_mut().expect("browse stack").pos
+        } else {
+            &mut self.cv.pos[self.cv.sub]
+        }
+    }
+
+    fn after_change(&self, path: &str, removed: bool) {
+        let prefix = format!("{}/", path);
+        for it in self.all_items() {
+            if removed && (it.path == path || it.path.starts_with(&prefix)) {
+                it.set_gone(true);
+                it.set_selected(false);
+            } else if it.path == path || path.starts_with(&format!("{}/", it.path)) {
+                cleaner::measure(&it);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ process data
+
+    pub fn proc_visible(&self, m: &Metrics) -> Vec<ProcInfo> {
+        let f = self.pv.filter.to_lowercase();
+        let mut v: Vec<ProcInfo> = m
+            .procs
+            .iter()
+            .filter(|p| !self.pv.mine_only || p.uid == self.uid)
+            .filter(|p| {
+                f.is_empty()
+                    || p.name.to_lowercase().contains(&f)
+                    || p.cmd.to_lowercase().contains(&f)
+                    || p.pid.to_string() == f
+            })
+            .cloned()
+            .collect();
+        match self.pv.sort {
+            ProcSort::Cpu => v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))),
+            ProcSort::Mem => v.sort_by_key(|p| std::cmp::Reverse(p.mem)),
+            ProcSort::Pid => v.sort_by_key(|p| p.pid),
+            ProcSort::Name => v.sort_by_key(|p| p.name.to_lowercase()),
+        }
+        v
+    }
+
+    pub fn startup_visible(&self) -> Vec<StartupItem> {
+        let items = self.sv.items.lock().unwrap().clone();
+        items
+            .into_iter()
+            .filter(|i| match self.sv.filter {
+                1 => i.pid.is_some(),
+                2 => i.orphaned(),
+                _ => true,
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------ keys
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        // modal first
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Confirm {
+                title,
+                lines,
+                action,
+            } => {
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.busy = Some("Working...".into());
+                    self.deferred = Some(action);
+                } else if matches!(k.code, KeyCode::Up | KeyCode::Down) {
+                    self.modal = Modal::Confirm {
+                        title,
+                        lines,
+                        action,
+                    };
+                } else {
+                    self.flash("Cancelled.");
+                }
+                return;
+            }
+            Modal::Info { .. } => return,
+            Modal::None => {}
+        }
+        if self.pv.editing && self.tab == T_PROC {
+            match k.code {
+                KeyCode::Enter | KeyCode::Esc => self.pv.editing = false,
+                KeyCode::Backspace => {
+                    self.pv.filter.pop();
+                }
+                KeyCode::Char(c) => self.pv.filter.push(c),
+                _ => {}
+            }
+            self.pv.pos.key = None;
+            return;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match k.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char(c @ '1'..='5') => self.set_tab(c as usize - '1' as usize),
+            KeyCode::Tab => self.set_tab((self.tab + 1) % TABS.len()),
+            KeyCode::BackTab => self.set_tab((self.tab + TABS.len() - 1) % TABS.len()),
+            KeyCode::Char('?') => self.help(),
+            KeyCode::Char('T') => self.ask_empty_trash(),
+            _ => match self.tab {
+                T_DASH => self.key_dash(k),
+                T_CLEAN => self.key_clean(k),
+                T_PROC => self.key_proc(k),
+                T_START => self.key_start(k),
+                _ => self.key_maint(k),
+            },
+        }
+    }
+
+    fn key_dash(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Char('r') {
+            self.checks
+                .refresh(self.ctx, self.metrics.clone(), self.uid);
+            self.flash("Re-running health checks...");
+        }
+    }
+
+    fn key_clean(&mut self, k: KeyEvent) {
+        let vis = self.clean_visible();
+        let keys: Vec<String> = vis.iter().map(|i| i.path.clone()).collect();
+        if self.cv.sub == BROWSE && self.cv.stack.is_empty() {
+            self.cv.sub = 0;
+        }
+        let cur_idx = self.clean_pos().sync(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        let page = self.page;
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), page) {
+            self.clean_pos().set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('[') | KeyCode::Char(']') => {
+                let n = SUBS.len() as isize;
+                let d = if k.code == KeyCode::Char(']') { 1 } else { -1 };
+                let mut s = (self.cv.sub as isize + d).rem_euclid(n) as usize;
+                if s == BROWSE && self.cv.stack.is_empty() {
+                    s = (s as isize + d).rem_euclid(n) as usize;
+                }
+                self.cv.sub = s;
+                self.cv.prev_sub = None;
+            }
+            KeyCode::Char('b') => {
+                if self.cv.stack.is_empty() {
+                    let home = self.ctx.home.clone();
+                    self.open_dir(&home, Level::None);
+                    self.cv.prev_sub = None;
+                } else {
+                    self.cv.sub = BROWSE;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(it) = cur {
+                    if it.mode == cleaner::Mode::Manual {
+                        self.flash(format!(
+                            "Manual item: {}",
+                            it.cmd.clone().unwrap_or_default()
+                        ));
+                    } else if it.level() == Level::Careful {
+                        self.flash(format!("CAREFUL item - remove it yourself: {}", it.note));
+                    } else {
+                        it.set_selected(!it.selected());
+                        let i = cur_idx.unwrap_or(0) as isize + 1;
+                        self.clean_pos().set(i, &keys);
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                let mut c = 0;
+                for it in &vis {
+                    if it.level() == Level::Safe
+                        && !matches!(it.effective(), Eff::Manual | Eff::Missing)
+                    {
+                        it.set_selected(true);
+                        c += 1;
+                    }
+                }
+                self.flash(format!("Selected {} SAFE item(s) in this view.", c));
+            }
+            KeyCode::Char('n') => {
+                for it in self.all_items() {
+                    it.set_selected(false);
+                }
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(it) = cur {
+                    if it.isdir {
+                        self.open_dir(&it.path.clone(), it.level());
+                    } else {
+                        self.flash(it.describe(self.ctx));
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Esc | KeyCode::Char('h') => {
+                self.go_back()
+            }
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_clean(cur),
+            KeyCode::Char('o') => {
+                if let Some(it) = cur {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&it.path)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            KeyCode::Char('f') => self.cv.filter = (self.cv.filter + 1) % FILTERS.len(),
+            KeyCode::Char('s') => self.cv.sort = (self.cv.sort + 1) % SORTS.len(),
+            KeyCode::Char('r') => {
+                if let Some(it) = cur {
+                    cleaner::measure(&it);
+                }
+            }
+            KeyCode::Char('e') => {
+                let sel = self.selected_items();
+                if sel.is_empty() {
+                    self.flash("Select items first (Space).");
+                } else {
+                    match cleaner::export_script(self.ctx, &sel) {
+                        Ok(p) => self.flash(format!("Exported to {}", self.ctx.tilde(&p))),
+                        Err(e) => self.flash(format!("Export failed: {}", e)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_dir(&mut self, path: &str, level: Level) {
+        match cleaner::list_dir(self.ctx, path, level) {
+            Ok(items) => {
+                if self.cv.sub != BROWSE {
+                    self.cv.prev_sub = Some(self.cv.sub);
+                    self.cv.stack.clear();
+                    self.cv.sub = BROWSE;
+                }
+                self.cv.stack.push(BrowseLevel {
+                    path: path.to_string(),
+                    items,
+                    pos: Pos::default(),
+                });
+            }
+            Err(e) => self.flash(e),
+        }
+    }
+
+    fn go_back(&mut self) {
+        if self.cv.sub != BROWSE {
+            return;
+        }
+        if self.cv.stack.len() > 1 {
+            self.cv.stack.pop();
+        } else if let Some(p) = self.cv.prev_sub.take() {
+            self.cv.sub = p;
+        } else if let Some(top) = self.cv.stack.last()
+            && top.path != "/"
+        {
+            let parent = std::path::Path::new(&top.path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or("/".into());
+            self.cv.stack.clear();
+            self.cv.sub = 0;
+            self.open_dir(&parent, Level::None);
+            self.cv.prev_sub = None;
+        }
+    }
+
+    fn ask_clean(&mut self, cur: Option<Arc<Item>>) {
+        let mut targets = self.selected_items();
+        if targets.is_empty() {
+            targets.extend(cur);
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let plan = Plan::build(self.ctx, targets);
+        if plan.is_empty() {
+            self.flash(format!("Nothing to do. {}", plan.skipped.join("; ")));
+            return;
+        }
+        let n = plan.trash.len() + plan.cmds.len();
+        let lines = plan.lines(self.ctx);
+        self.confirm(format!("Clean {} item(s)?", n), lines, Action::Clean(plan));
+    }
+
+    fn ask_empty_trash(&mut self) {
+        let size = match maint::trash_kb(self.ctx) {
+            Some(kb) => hsize_kb(Some(kb)),
+            None => "size unknown without Full Disk Access".into(),
+        };
+        self.confirm(
+            "Empty Trash?",
+            vec![
+                format!("Permanently delete everything in the Trash ({}).", size),
+                "This cannot be undone.".into(),
+            ],
+            Action::EmptyTrash,
+        );
+    }
+
+    fn key_proc(&mut self, k: KeyEvent) {
+        let m = self.metrics();
+        let vis = self.proc_visible(&m);
+        let keys: Vec<String> = vis.iter().map(|p| p.pid.to_string()).collect();
+        let cur_idx = self.pv.pos.sync(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.pv.pos.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('c') => self.pv.sort = ProcSort::Cpu,
+            KeyCode::Char('m') => self.pv.sort = ProcSort::Mem,
+            KeyCode::Char('p') => self.pv.sort = ProcSort::Pid,
+            KeyCode::Char('n') => self.pv.sort = ProcSort::Name,
+            KeyCode::Char('u') => self.pv.mine_only = !self.pv.mine_only,
+            KeyCode::Char('/') => {
+                self.pv.editing = true;
+                self.pv.filter.clear();
+            }
+            KeyCode::Esc => self.pv.filter.clear(),
+            KeyCode::Char('o') => {
+                if let Some(p) = cur.filter(|p| !p.exe.is_empty()) {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&p.exe)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('K') => {
+                let Some(p) = cur else { return };
+                let force = k.code == KeyCode::Char('K');
+                if let Some(why) = self.kill_refusal(&p) {
+                    self.flash(why);
+                    return;
+                }
+                let sudo = p.uid != self.uid;
+                let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                let mut lines = vec![
+                    format!(
+                        "{} {} (pid {}, user {})",
+                        if force { "Force kill" } else { "Quit" },
+                        p.name,
+                        p.pid,
+                        p.user
+                    ),
+                    format!("Command: {}", p.cmd.chars().take(90).collect::<String>()),
+                    format!("CPU {:.1}%   Memory {}", p.cpu, util::hbytes(p.mem)),
+                    String::new(),
+                ];
+                if force {
+                    lines.push("SIGKILL: unsaved work in this process is lost.".into());
+                } else {
+                    lines.push("SIGTERM: asks the process to quit cleanly.".into());
+                }
+                if sudo {
+                    lines.push(format!(
+                        "Owned by {} - runs `sudo kill` in the terminal.",
+                        p.user
+                    ));
+                }
+                self.confirm(
+                    format!(
+                        "{} process {}?",
+                        if force { "Force kill" } else { "Quit" },
+                        p.pid
+                    ),
+                    lines,
+                    Action::Kill {
+                        pid: p.pid,
+                        name: p.name.clone(),
+                        sig,
+                        sudo,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn kill_refusal(&self, p: &ProcInfo) -> Option<String> {
+        if p.pid <= 1 || p.pid == std::process::id() {
+            return Some("Refusing to signal this process.".into());
+        }
+        if CRITICAL_PROCS.contains(&p.name.as_str()) {
+            return Some(format!(
+                "{} is a core macOS process - quitting it can log you out or hang the Mac.",
+                p.name
+            ));
+        }
+        if managed::is_managed_name(&p.name) || managed::is_managed_name(&p.exe) {
+            return Some(format!(
+                "{} looks like company-managed security software - not touched here.",
+                p.name
+            ));
+        }
+        None
+    }
+
+    fn key_start(&mut self, k: KeyEvent) {
+        let vis = self.startup_visible();
+        let keys: Vec<String> = vis.iter().map(|i| i.plist.clone()).collect();
+        let cur_idx = self.sv.pos.sync(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.sv.pos.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('r') => self.rescan_startup(),
+            KeyCode::Char('f') => self.sv.filter = (self.sv.filter + 1) % START_FILTERS.len(),
+            KeyCode::Char('o') => {
+                if let Some(it) = cur {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&it.plist)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('e') => {
+                let Some(it) = cur else { return };
+                if let Some(why) = startup_refusal(&it) {
+                    self.flash(why);
+                    return;
+                }
+                let cmds = it.toggle_cmds(self.uid);
+                let verb = if it.disabled { "Enable" } else { "Disable" };
+                let mut lines = vec![
+                    format!("{} {} ({})", verb, it.label, it.scope.as_str()),
+                    format!(
+                        "Program: {}",
+                        if it.program.is_empty() {
+                            "?"
+                        } else {
+                            &it.program
+                        }
+                    ),
+                    String::new(),
+                    "Commands:".into(),
+                ];
+                lines.extend(cmds.iter().map(|c| format!("   $ {}", c.display())));
+                lines.push(String::new());
+                lines.push("Reversible: select it again to undo.".into());
+                if it.needs_sudo() {
+                    lines.push("System daemon: runs with sudo in the terminal.".into());
+                }
+                let terminal = it.needs_sudo();
+                self.confirm(
+                    format!("{} startup item?", verb),
+                    lines,
+                    Action::Run {
+                        cmds,
+                        then: Then::RescanStartup,
+                        terminal,
+                    },
+                );
+            }
+            KeyCode::Char('d') => {
+                let Some(it) = cur else { return };
+                if let Some(why) = startup_refusal(&it) {
+                    self.flash(why);
+                    return;
+                }
+                if it.scope != Scope::User {
+                    self.flash("Only your own agents (~/Library/LaunchAgents) can be removed here. Disable this one instead (Space).");
+                    return;
+                }
+                if !self.ctx.can_trash(&it.plist) {
+                    self.flash("Protected location.");
+                    return;
+                }
+                let lines = vec![
+                    format!("Stop {} and move its plist to the Trash:", it.label),
+                    format!("   {}", self.ctx.tilde(&it.plist)),
+                    String::new(),
+                    "Undo: Put Back from the Trash, then log out and in.".into(),
+                ];
+                self.confirm("Remove startup item?", lines, Action::RemoveAgent(it));
+            }
+            _ => {}
+        }
+    }
+
+    fn key_maint(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Left | KeyCode::Right => {
+                self.mv.sub = 1 - self.mv.sub;
+                return;
+            }
+            KeyCode::Char('r') => {
+                self.checks
+                    .refresh(self.ctx, self.metrics.clone(), self.uid);
+                self.flash("Re-running health checks...");
+                return;
+            }
+            _ => {}
+        }
+        if self.mv.sub == 0 {
+            let list = self.checks.list.lock().unwrap().clone();
+            let keys: Vec<String> = list.iter().map(|c| c.name.to_string()).collect();
+            let cur_idx = self.mv.pos_h.sync(&keys);
+            if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+                self.mv.pos_h.set(n, &keys);
+                return;
+            }
+            if k.code == KeyCode::Enter {
+                let Some(c) = cur_idx.map(|i| list[i].clone()) else {
+                    return;
+                };
+                match c.fix {
+                    Fix::None => self.flash("No automatic fix for this one."),
+                    Fix::Goto(t, _) => self.set_tab(t),
+                    Fix::EmptyTrash => self.ask_empty_trash(),
+                    Fix::Cmds(cmds) => {
+                        let mut lines = vec![
+                            format!("{}: {}", c.name, c.detail),
+                            String::new(),
+                            "Commands:".into(),
+                        ];
+                        lines.extend(cmds.iter().map(|c| format!("   $ {}", c.display())));
+                        let terminal = cmds.iter().any(|c| c.sudo);
+                        self.confirm(
+                            format!("Fix: {}?", c.name),
+                            lines,
+                            Action::Run {
+                                cmds,
+                                then: Then::Recheck,
+                                terminal,
+                            },
+                        );
+                    }
+                }
+            }
+        } else {
+            let keys: Vec<String> = self.mv.tasks.iter().map(|t| t.name.to_string()).collect();
+            let cur_idx = self.mv.pos_t.sync(&keys);
+            if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+                self.mv.pos_t.set(n, &keys);
+                return;
+            }
+            if k.code == KeyCode::Enter {
+                let Some(t) = cur_idx.map(|i| self.mv.tasks[i].clone()) else {
+                    return;
+                };
+                if !t.available() {
+                    let missing: Vec<_> = t
+                        .cmds
+                        .iter()
+                        .filter(|c| !c.available())
+                        .map(|c| c.argv[0].clone())
+                        .collect();
+                    self.flash(format!(
+                        "Not available: {} not installed.",
+                        missing.join(", ")
+                    ));
+                    return;
+                }
+                let mut lines = vec![
+                    t.desc.to_string(),
+                    String::new(),
+                    "Commands (run in the terminal):".into(),
+                ];
+                lines.extend(t.cmds.iter().map(|c| format!("   $ {}", c.display())));
+                if t.needs_sudo() {
+                    lines.push(String::new());
+                    lines.push("sudo will ask for your password.".into());
+                }
+                self.confirm(
+                    format!("Run: {}?", t.name),
+                    lines,
+                    Action::Run {
+                        cmds: t.cmds,
+                        then: Then::Recheck,
+                        terminal: true,
+                    },
+                );
+            }
+        }
+    }
+
+    fn help(&mut self) {
+        let mut lines: Vec<String> = vec![
+            "Global:  1-5 / Tab  switch tab    ?  help    T  empty Trash    q  quit".into(),
+            String::new(),
+        ];
+        let tab: &[&str] = match self.tab {
+            T_DASH => &[
+                "Dashboard:",
+                "  Live CPU, memory, network, disk, battery and a health summary.",
+                "  r  re-run health checks",
+            ],
+            T_CLEAN => &[
+                "Cleaner:",
+                "  [ ]  switch view (Candidates, Projects, Large files, Downloads, Apps, Browse)",
+                "  Up/Down j/k  move        Space  select        a  select all SAFE in view",
+                "  Enter/Right  open folder Left/Esc  back       n  clear selection",
+                "  d  clean selected (moves to Trash, confirm first)   b  browse home",
+                "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
+                "",
+                "  Cleaning moves files to the Trash (Put Back works). Space is freed after T.",
+                "  SAFE regenerates on its own; REVIEW check first; CAREFUL is personal data.",
+            ],
+            T_PROC => &[
+                "Processes:",
+                "  c/m/p/n  sort by CPU / memory / pid / name     u  only my processes",
+                "  /  filter (Enter to finish, Esc clears)          o  reveal executable",
+                "  x  quit process (SIGTERM)    K  force kill (SIGKILL)",
+                "  Other users' processes use sudo. Core macOS and security agents are refused.",
+            ],
+            T_START => &[
+                "Startup items (launchd):",
+                "  Space/Enter  disable or enable (reversible)    d  remove your own agent",
+                "  f  filter all/running/problems   o  reveal plist   r  rescan",
+                "  ORPHAN = the program it starts no longer exists (app was deleted).",
+                "  Company-managed security agents can't be changed here.",
+            ],
+            _ => &[
+                "Maintenance:",
+                "  [ ] or Left/Right  switch Health checks / Tasks",
+                "  Enter  apply the suggested fix / run the task (confirm first)",
+                "  r  re-run health checks",
+                "  Tasks run in the terminal so you can see the output; sudo asks for your password.",
+            ],
+        };
+        lines.extend(tab.iter().map(|s| s.to_string()));
+        self.info("Help", lines);
+    }
+
+    // ------------------------------------------------------------ actions
+
+    /// Runs an approved action (called by the main loop after a "Working..." frame).
+    pub fn execute(&mut self, action: Action) {
+        match action {
+            Action::Clean(plan) => {
+                let mut errors = Vec::new();
+                let tkb = plan.trash_kb(); // before re-measuring resets sizes
+                if !plan.trash.is_empty() {
+                    let paths = plan.trash_paths(self.ctx, &mut errors);
+                    errors.extend(safety::move_to_trash(
+                        self.ctx,
+                        &paths,
+                        safety::trash_mode(),
+                    ));
+                    for (it, m) in &plan.trash {
+                        self.after_change(&it.path, *m != Eff::Contents);
+                        for p in paths
+                            .iter()
+                            .filter(|p| p.starts_with(&format!("{}/", it.path)))
+                        {
+                            if !safety::lexists(p) {
+                                self.after_change(p, true);
+                            }
+                        }
+                    }
+                    self.trashed_kb += tkb;
+                }
+                for it in self.all_items() {
+                    it.set_selected(false);
+                }
+                self.after_change(&self.ctx.trash.clone(), false);
+                if !plan.cmds.is_empty() {
+                    let cmds = plan
+                        .cmds
+                        .iter()
+                        .map(|i| Cmd::sh(&i.label, i.cmd.as_deref().unwrap_or("true"), false))
+                        .collect();
+                    self.terminal_request = Some((cmds, Then::Remeasure(plan.cmds.clone())));
+                }
+                if let Some(e) = errors.first() {
+                    self.flash(format!("Done with {} error(s): {}", errors.len(), e));
+                } else if !plan.trash.is_empty() {
+                    self.flash(format!(
+                        "Done. Moved {} to Trash - press T to empty it and free the space.",
+                        hsize_kb(Some(tkb))
+                    ));
+                }
+            }
+            Action::EmptyTrash => {
+                let (ok, out) = util::output_all(&[
+                    "osascript".into(),
+                    "-e".into(),
+                    safety::EMPTY_TRASH.into(),
+                ]);
+                self.after_change(&self.ctx.trash.clone(), false);
+                self.flash(if ok {
+                    "Trash emptied.".to_string()
+                } else {
+                    format!("Finder error: {}", out.trim())
+                });
+                self.checks
+                    .refresh(self.ctx, self.metrics.clone(), self.uid);
+            }
+            Action::Kill {
+                pid,
+                name,
+                sig,
+                sudo,
+            } => {
+                if sudo {
+                    let s = if sig == libc::SIGKILL {
+                        "-KILL"
+                    } else {
+                        "-TERM"
+                    };
+                    self.terminal_request = Some((
+                        vec![Cmd::new(
+                            &format!("Signal {}", name),
+                            &["kill", s, &pid.to_string()],
+                            true,
+                        )],
+                        Then::Nothing,
+                    ));
+                } else {
+                    let r = unsafe { libc::kill(pid as i32, sig) };
+                    if r == 0 {
+                        self.flash(format!(
+                            "Sent {} to {} ({}).",
+                            if sig == libc::SIGKILL {
+                                "SIGKILL"
+                            } else {
+                                "SIGTERM"
+                            },
+                            name,
+                            pid
+                        ));
+                    } else {
+                        self.flash(format!(
+                            "kill {} failed: {}",
+                            pid,
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                }
+            }
+            Action::Run {
+                cmds,
+                then,
+                terminal,
+            } => {
+                if terminal || cmds.iter().any(|c| c.sudo) {
+                    self.terminal_request = Some((cmds, then));
+                } else {
+                    let mut errs = Vec::new();
+                    for c in &cmds {
+                        let (ok, out) = util::output_all(&c.argv);
+                        if !ok {
+                            errs.push(format!("{}: {}", c.label, util::oneline(out.trim())));
+                        }
+                    }
+                    if errs.is_empty() {
+                        self.flash("Done.");
+                    } else {
+                        self.flash(errs.join("; "));
+                    }
+                    self.after(then);
+                }
+            }
+            Action::RemoveAgent(it) => {
+                let target = format!("gui/{}/{}", self.uid, it.label);
+                let _ = util::output_all(&["launchctl".into(), "bootout".into(), target]);
+                let errs = safety::move_to_trash(
+                    self.ctx,
+                    std::slice::from_ref(&it.plist),
+                    safety::trash_mode(),
+                );
+                if errs.is_empty() {
+                    self.flash(format!("Removed {} (plist is in the Trash).", it.label));
+                } else {
+                    self.flash(errs.join("; "));
+                }
+                self.rescan_startup();
+            }
+        }
+    }
+
+    pub fn after(&mut self, then: Then) {
+        match then {
+            Then::Nothing => {}
+            Then::RescanStartup => self.rescan_startup(),
+            Then::Recheck => self
+                .checks
+                .refresh(self.ctx, self.metrics.clone(), self.uid),
+            Then::Remeasure(items) => {
+                for it in items {
+                    cleaner::measure(&it);
+                }
+            }
+        }
+    }
+}
+
+fn startup_refusal(it: &StartupItem) -> Option<String> {
+    if it.managed {
+        return Some(format!(
+            "{} is company-managed / security software - not changeable here.",
+            it.label
+        ));
+    }
+    if it.label.starts_with("com.apple.") {
+        return Some("Apple system item - not changeable here.".into());
+    }
+    None
+}

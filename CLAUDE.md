@@ -1,0 +1,67 @@
+# mac-doctor
+
+Rust TUI "system doctor" for macOS: live resources, disk cleanup, processes, startup items,
+health checks and maintenance tasks.
+
+## Build / run / test
+```bash
+cargo build --release
+./target/release/mac-doctor                 # TUI
+./target/release/mac-doctor --quick         # skip large-file + app scans
+./target/release/mac-doctor --report        # one-shot text report, no TUI (read-only)
+cargo test                                  # unit + safety regression tests (fake HOME in tempdirs)
+cargo clippy --release                      # keep at 0 warnings
+```
+TUI smoke test without touching real files (drive it with tmux send-keys / capture-pane):
+```bash
+HOME=/path/to/fakehome MAC_DOCTOR_TRASH=rename ./target/release/mac-doctor --min-mb 0 --quick
+```
+`MAC_DOCTOR_TRASH=rename` forces rename-into-`$HOME/.Trash` (no `/usr/bin/trash`, no Finder),
+so a fake HOME never sends files to the real user's Trash.
+
+## Hard rules
+- **Never delete permanently** except the explicit "Empty Trash" action (`T`). All cleaning =
+  move to Trash. Never add `remove_dir_all` / `remove_file` / `rm` code paths for user data.
+- **Every destructive or system-changing action needs a confirm dialog** that lists exactly
+  what will happen (paths or the literal commands).
+- **sudo only per action, after confirm**, and always in the real terminal (TUI suspended via
+  `run_in_terminal`) so sudo prompts normally. The app itself never runs as root.
+- **Never touch company-managed / security software** (`managed.rs`): no disable, kill or trash.
+  Also refused: `com.apple.*` launchd items and core macOS processes (`CRITICAL_PROCS`).
+- **Never delete real files while testing.** Tests use `tempfile` fake homes and
+  `TrashMode::RenameOnly`. Ask the user before anything touches their real home folder.
+- Commands are argv vectors (`util::Cmd`), not shell strings. `Cmd::sh` only for fixed literals.
+
+## Architecture (src/)
+- `main.rs` - args (clap), event loop, `run_in_terminal` (suspend TUI for commands/sudo).
+- `app.rs` - all state + key handling. Approved actions go `Modal::Confirm` -> `deferred`
+  (executed after a "Working..." frame) -> optional `terminal_request`.
+- `ui.rs` - ratatui drawing only. 5 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance.
+- `safety.rs` - `Ctx` (HOME-derived paths), `can_trash()` (PROTECTED + PROTECTED_TREES,
+  parent dirs resolved so symlinked folders can't escape), `move_to_trash()`
+  (symlinks via rename only -> `/usr/bin/trash` -> Finder AppleScript -> rename).
+- `cleaner.rs` - `KNOWN` table `(level, label, path, mode, cmd, fallback, note)`, `Item`
+  (atomics, shared with scanner threads), `Scanner` (background thread; sizes via rayon
+  parallel walker `dir_kb`, like `du -sk`), `Plan` (dedupe children, refuse protected/CAREFUL),
+  `export_script` (shell-quoted, all commented out).
+- `metrics.rs` - sysinfo sampler thread (1.5 s): CPU/cores, memory, pressure (sysctl), swap,
+  load, net rates, disk (statvfs on /System/Volumes/Data), battery (pmset + ioreg), thermal,
+  processes (other users' uid/rss/cpu/age filled from `ps`).
+- `startup.rs` - LaunchAgents (user/global) + LaunchDaemons; disabled state from
+  `launchctl print-disabled`, running from `launchctl list` / `launchctl print system`.
+  Toggle = `launchctl disable|enable` + `bootout|bootstrap` (reversible). Remove = own agents only.
+- `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
+  `--report` printer.
+
+## Status
+- Built and smoke-tested on macOS 27.2 / Apple M4 (tmux-driven, fake HOME): dashboard,
+  cleaner `a` -> `d` -> `y` regression, startup refusal of managed agents, kill refusal.
+- Not yet exercised for real: sudo tasks, launchctl enable/disable, Finder trash path with
+  Put Back, Empty Trash, Apps-tab trashing. Try these by hand first.
+
+## Ideas
+- Network tab (Wi-Fi signal/latency/DNS test, listening ports via `lsof -i`).
+- Login items (Background Task Management) - needs `sfltool dumpbtm` (sudo).
+- App uninstaller: find leftovers (Containers, Application Support, Preferences) by bundle id.
+- Persist settings (thresholds, hidden items) in `~/Library/Application Support/mac-doctor`.
+- Signed/notarized universal binary + Homebrew tap.
