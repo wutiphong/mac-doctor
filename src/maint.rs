@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::growth;
 use crate::metrics::{self, Metrics};
 use crate::safety::Ctx;
 use crate::security;
@@ -413,6 +414,58 @@ pub fn run_checks(ctx: &Ctx, m: &Metrics, uid: u32) -> Vec<Check> {
                         },
                     Fix::Goto(TAB_STARTUP, "Review them in Startup (Enter: details)"),
                 )
+            });
+        });
+        s.spawn(|| {
+            let snaps = growth::load(ctx);
+            add(match growth::latest_growth(&snaps) {
+                Ok(g) if g.is_empty() => chk(
+                    "Growth (7 days)",
+                    St::Ok,
+                    "no cleanup candidate grew by 100 MB or more",
+                    Fix::None,
+                ),
+                Ok(g) => {
+                    let top = g[0].1;
+                    let text = g
+                        .iter()
+                        .take(3)
+                        .map(|(p, d, n)| {
+                            let name = Path::new(p)
+                                .file_name()
+                                .map(|x| x.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| ctx.tilde(p));
+                            format!("{} {}", name, growth::label(*d, *n))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    chk(
+                        "Growth (7 days)",
+                        if top >= 5 * 1024 * 1024 {
+                            St::Warn
+                        } else {
+                            St::Info
+                        },
+                        text,
+                        Fix::Goto(1, "See them in Cleaner (s: sort by growth)"),
+                    )
+                }
+                Err(first) => chk(
+                    "Growth (7 days)",
+                    St::Info,
+                    match first {
+                        Some(d) => {
+                            let (y, m, dd) = util::civil_from_days(d);
+                            format!(
+                                "first size snapshot {:04}-{:02}-{:02}; growth shows from tomorrow",
+                                y, m, dd
+                            )
+                        }
+                        None => "no size snapshot yet (open Cleaner, or the daily check takes one)"
+                            .into(),
+                    },
+                    Fix::None,
+                ),
             });
         });
         s.spawn(|| {
@@ -897,6 +950,9 @@ pub fn problems_summary(checks: &[Check]) -> Option<String> {
 
 /// `--check`: run the health checks, print WARN/FAIL ones, notify if there are any.
 pub fn check_and_notify(ctx: &Ctx) {
+    // today's sizes first, so "Growth (7 days)" builds up even if the app is never opened
+    let sizes = growth::measure_candidates(ctx);
+    let _ = growth::record(ctx, growth::today(), sizes);
     let m = sample();
     let uid = unsafe { libc::getuid() };
     let checks = run_checks(ctx, &m, uid);

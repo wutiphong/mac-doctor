@@ -149,7 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         )
     } else {
         let hint = match app.tab {
-            T_DASH => " 1-6 tabs  r recheck  t theme  T empty Trash  ? help  q quit",
+            T_DASH => " 1-6 tabs  r recheck  t theme  , settings  T empty Trash  ? help  q quit",
             T_NET => " r re-check  n speed test  x quit process  K force kill  o reveal  ? help",
             T_CLEAN if app.cv.sub == BROWSE => {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  v treemap  [ ] view  s sort  o Finder  ? help"
@@ -194,6 +194,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_run(f, app, area);
     } else if let Modal::ThemePick { sel, original } = app.modal {
         draw_theme_pick(f, sel, original, area);
+    } else if let Modal::Settings { sel, vals } = app.modal {
+        draw_settings(f, sel, &vals, area);
     } else {
         draw_modal(f, app, area);
     }
@@ -444,6 +446,59 @@ fn draw_run(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+fn draw_settings(f: &mut Frame, sel: usize, vals: &[f64; 4], area: Rect) {
+    let p = theme::p();
+    let mut lines = vec![Line::from("")];
+    for (i, ((label, unit, _), v)) in SETTINGS.iter().zip(vals).enumerate() {
+        let on = i == sel;
+        let row = if on { theme::highlight() } else { Style::new() };
+        let shown = if v.fract() == 0.0 {
+            format!("{:.0}", v)
+        } else {
+            format!("{}", v)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if on { " > " } else { "   " }, row.fg(p.accent)),
+            Span::styled(format!("{:<30}", label), row.fg(p.text)),
+            Span::styled(if on { " < " } else { "   " }, row.fg(p.muted)),
+            Span::styled(format!("{:>6} {:<4}", shown, unit), row.fg(p.accent).bold()),
+            Span::styled(if on { " > " } else { "   " }, row.fg(p.muted)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "   Saved in ~/Library/Application Support/mac-doctor/config.",
+        Style::new().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   Flags on the command line (--min-mb ...) still win for that run.",
+        Style::new().fg(p.muted),
+    )));
+    let w = 64u16.min(area.width);
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let r = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                panel()
+                    .border_style(Style::new().fg(p.accent))
+                    .title(" Settings ")
+                    .title_bottom(
+                        Line::from(" Up/Down choose  Left/Right change  Enter save  Esc cancel ")
+                            .style(theme::muted()),
+                    ),
+            )
+            .style(theme::base()),
+        r,
+    );
+}
+
 fn draw_theme_pick(f: &mut Frame, sel: usize, original: theme::Theme, area: Rect) {
     let p = theme::p();
     let mut lines = vec![Line::from("")];
@@ -498,7 +553,11 @@ fn draw_theme_pick(f: &mut Frame, sel: usize, original: theme::Theme, area: Rect
 
 fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     let (title, lines, prompt, color) = match &app.modal {
-        Modal::None | Modal::Detail { .. } | Modal::ThemePick { .. } | Modal::Run(_) => return,
+        Modal::None
+        | Modal::Detail { .. }
+        | Modal::ThemePick { .. }
+        | Modal::Settings { .. }
+        | Modal::Run(_) => return,
         Modal::Confirm {
             title,
             lines,
@@ -1170,6 +1229,9 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
         format!("  {}", status),
         Style::new().fg(theme::p().accent),
     ));
+    if app.cv.show_hidden {
+        spans.push(Span::styled("   showing hidden", theme::header()));
+    }
     if app.cv.searching || !app.cv.search.is_empty() {
         spans.push(Span::styled(
             format!(
@@ -1257,7 +1319,11 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
                 let n = ((10 * kb.unwrap_or(0) / maxkb) as usize).min(10);
                 format!("[{}{}]", "#".repeat(n), " ".repeat(10 - n))
             } else {
-                it.get_extra()
+                // what grew since about a week ago (Candidates / Projects)
+                match app.cv.growth.get(&it.path) {
+                    Some((d, n)) => crate::growth::label(*d, *n),
+                    None => it.get_extra(),
+                }
             };
             let st = if it.selected() {
                 Style::new().bold()

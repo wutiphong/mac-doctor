@@ -1,9 +1,11 @@
 mod app;
 mod btm;
 mod cleaner;
+mod config;
 mod dupes;
 mod events;
 mod ext;
+mod growth;
 mod history;
 mod maint;
 mod managed;
@@ -210,8 +212,40 @@ fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
     Ok(app.trashed_kb)
 }
 
+/// Flags from the command line; a value not given there comes from the saved settings
+/// (`config.rs`), else the built-in default.
+fn parse_args() -> Args {
+    use clap::parser::ValueSource;
+    use clap::{CommandFactory, FromArgMatches};
+    let m = Args::command().get_matches();
+    let mut a = Args::from_arg_matches(&m).unwrap_or_else(|e| e.exit());
+    let c = config::load(safety::ctx());
+    let unset = |id: &str| m.value_source(id) != Some(ValueSource::CommandLine);
+    if unset("min_mb")
+        && let Some(v) = c.min_mb
+    {
+        a.min_mb = v;
+    }
+    if unset("days")
+        && let Some(v) = c.days
+    {
+        a.days = v;
+    }
+    if unset("large_mb")
+        && let Some(v) = c.large_mb
+    {
+        a.large_mb = v;
+    }
+    if unset("interval")
+        && let Some(v) = c.interval
+    {
+        a.interval = v;
+    }
+    a
+}
+
 fn main() {
-    let args = Args::parse();
+    let args = parse_args();
     if !cfg!(target_os = "macos") {
         eprintln!("mac-doctor is for macOS only.");
         std::process::exit(1);

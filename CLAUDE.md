@@ -114,6 +114,15 @@ so a fake HOME never sends files to the real user's Trash.
   name is recorded only if it wasn't taken before; a clash (`name HH-MM-SS-mmm.ext`) is found via
   Finder at put-back time. `u` puts back (never replaces an existing path).
 - Cleaner `/` search: words (any case) over label + path in every view; `App::matches`.
+- `config.rs` - remembered settings in `~/Library/Application Support/mac-doctor/config` (key = value,
+  unknown lines kept): min_mb/days/large_mb/interval (`,` Settings modal; `main::parse_args` uses
+  them only for flags not given on the command line), Cleaner filter/sort, Processes sort,
+  `hide = <path>` (Cleaner `H`; hides the path and everything under it; Duplicates hides the
+  group's folder; `.` shows hidden).
+- `growth.rs` - daily size snapshots of Candidates + Projects in `sizes.tsv` (35 days), written
+  by the app after the first full scan (`App::tick_growth`) and by `--check`; growth vs the oldest
+  snapshot within 7 days: Cleaner column (`+1.2 GB/6d`), sort "growth", health check
+  "Growth (7 days)" (WARN >= 5 GB).
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--check` (`check_and_notify`, osascript notification with the text as argv). Task
   "Daily check notification" is handled by the app: writes/loads or unloads/trashes

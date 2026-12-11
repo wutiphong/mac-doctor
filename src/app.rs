@@ -10,8 +10,10 @@ use ratatui::widgets::TableState;
 use crate::Args;
 use crate::btm::{self, BtmItem};
 use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
+use crate::config;
 use crate::dupes;
 use crate::ext::{self, ExtItem};
+use crate::growth;
 use crate::history;
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
@@ -59,7 +61,31 @@ pub const FILTERS: [Option<Level>; 4] = [
     Some(Level::Review),
     Some(Level::Careful),
 ];
-pub const SORTS: [&str; 3] = ["size", "name", "level"];
+pub const SORTS: [&str; 4] = ["size", "name", "level", "growth"];
+
+/// Settings (`,`): label, unit, choices. Values outside the choices snap to the nearest.
+pub const SETTINGS: [(&str, &str, &[f64]); 4] = [
+    (
+        "Hide candidates smaller than",
+        "MB",
+        &[0.0, 10.0, 50.0, 100.0, 250.0, 500.0, 1000.0],
+    ),
+    (
+        "Old / inactive after",
+        "days",
+        &[30.0, 60.0, 90.0, 180.0, 365.0],
+    ),
+    (
+        "Large file from",
+        "MB",
+        &[100.0, 250.0, 500.0, 1024.0, 2048.0, 5120.0],
+    ),
+    (
+        "Sample CPU / memory every",
+        "s",
+        &[0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0],
+    ),
+];
 
 /// Never signal these: the Mac logs out, hangs or reboots.
 const CRITICAL_PROCS: &[&str] = &[
@@ -191,6 +217,12 @@ pub struct CleanerView {
     /// `/` text filter for every Cleaner view; `searching` while typing it
     pub search: String,
     pub searching: bool,
+    /// `.`: also list what was hidden with `H`
+    pub show_hidden: bool,
+    /// path -> (KB change, over days) vs the snapshot about a week ago
+    pub growth: std::collections::HashMap<String, (i64, i64)>,
+    /// today's size snapshot written (once per run, after the first full scan)
+    pub growth_saved: bool,
     pub dup: Arc<Mutex<dupes::State>>,
     pub dup_busy: Arc<AtomicBool>,
     pub dup_cancel: Arc<AtomicBool>,
@@ -328,6 +360,11 @@ pub enum Modal {
         title: String,
         lines: Vec<String>,
     },
+    /// Settings (`,`): `vals` are being edited, saved on Enter.
+    Settings {
+        sel: usize,
+        vals: [f64; 4],
+    },
     /// Theme picker: moving the cursor applies the theme at once (live preview).
     ThemePick {
         sel: usize,
@@ -365,6 +402,7 @@ pub struct App {
     pub sv: StartupView,
     pub mv: MaintView,
     pub nv: NetView,
+    pub cfg: config::Config,
     pub checks: Checks,
     pub modal: Modal,
     pub flash: Option<(String, Instant)>,
@@ -393,6 +431,15 @@ impl App {
             large_mb: args.large_mb,
             quick: args.quick,
         };
+        let cfg = config::load(ctx);
+        let clean_filter = cfg.clean_filter.filter(|f| *f < FILTERS.len()).unwrap_or(0);
+        let clean_sort = cfg.clean_sort.filter(|s| *s < SORTS.len()).unwrap_or(0);
+        let proc_sort = match cfg.proc_sort.as_deref() {
+            Some("mem") => ProcSort::Mem,
+            Some("pid") => ProcSort::Pid,
+            Some("name") => ProcSort::Name,
+            _ => ProcSort::Cpu,
+        };
         App {
             ctx,
             uid,
@@ -403,8 +450,8 @@ impl App {
                 pos: Default::default(),
                 stack: vec![],
                 prev_sub: None,
-                filter: 0,
-                sort: 0,
+                filter: clean_filter,
+                sort: clean_sort,
                 dup: Default::default(),
                 dup_busy: Default::default(),
                 dup_cancel: Default::default(),
@@ -415,9 +462,12 @@ impl App {
                 history_stale: true,
                 search: String::new(),
                 searching: false,
+                show_hidden: false,
+                growth: Default::default(),
+                growth_saved: false,
             },
             pv: ProcView {
-                sort: ProcSort::Cpu,
+                sort: proc_sort,
                 filter: String::new(),
                 editing: false,
                 mine_only: false,
@@ -436,6 +486,7 @@ impl App {
                 pos_x: Pos::default(),
                 show_apple: false,
             },
+            cfg,
             nv: NetView {
                 state: Default::default(),
                 busy: Default::default(),
@@ -556,6 +607,170 @@ impl App {
     }
 
     // ------------------------------------------------------------ cleaner data
+
+    /// Hidden with `H`: the path itself or a folder above it.
+    pub fn is_hidden(&self, path: &str) -> bool {
+        self.cfg.hidden.iter().any(|h| {
+            path == h
+                || path
+                    .strip_prefix(h.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+    }
+
+    fn save_cfg(&mut self) {
+        if let Err(e) = config::save(self.ctx, &self.cfg) {
+            self.flash(format!("Settings not saved: {}", e));
+        }
+    }
+
+    /// `H`: hide / unhide the current item (in Duplicates: the group's folder when the
+    /// group sits in one folder, e.g. a game's data).
+    fn toggle_hidden(&mut self, it: &Item) {
+        let covering: Vec<String> = self
+            .cfg
+            .hidden
+            .iter()
+            .filter(|h| {
+                it.path == **h
+                    || it
+                        .path
+                        .strip_prefix(h.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        if !covering.is_empty() {
+            for h in &covering {
+                self.cfg.hidden.remove(h);
+            }
+            self.save_cfg();
+            self.flash(format!(
+                "Unhidden: {}",
+                covering
+                    .iter()
+                    .map(|h| self.ctx.tilde(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return;
+        }
+        let target = if self.cv.sub == DUPES {
+            let d = self.cv.dup.lock().unwrap();
+            let folder = d
+                .group_of_path(&it.path)
+                .map(|g| dupes::common_dir(&d.groups[g].paths));
+            let home = std::path::Path::new(&self.ctx.home);
+            match folder {
+                Some(f)
+                    if std::path::Path::new(&f)
+                        .strip_prefix(home)
+                        .is_ok_and(|r| r.components().count() >= 2) =>
+                {
+                    f
+                }
+                _ => it.path.clone(),
+            }
+        } else {
+            it.path.clone()
+        };
+        self.cfg.hidden.insert(target.clone());
+        self.save_cfg();
+        self.flash(format!(
+            "Hidden {} from the lists (. shows hidden, H there unhides).",
+            self.ctx.tilde(&target)
+        ));
+    }
+
+    /// After the first full scan of a run: store today's sizes, compare with a week ago.
+    fn tick_growth(&mut self) {
+        if self.cv.growth_saved
+            || !self.scanner.started
+            || !self.scanner.is_done()
+            || cleaner::PENDING.load(Ordering::Relaxed) > 0
+        {
+            return;
+        }
+        self.cv.growth_saved = true;
+        let lists = self.scanner.lists();
+        let mut sizes = std::collections::HashMap::new();
+        for l in [lists[0], lists[1]] {
+            for it in l.lock().unwrap().iter().filter(|i| !i.gone()) {
+                if let Some(kb) = it.kb() {
+                    sizes.insert(it.path.clone(), kb);
+                }
+            }
+        }
+        let day = growth::today();
+        let _ = growth::record(self.ctx, day, sizes.clone());
+        let snaps = growth::load(self.ctx);
+        if let Some(base) = growth::baseline(&snaps, day) {
+            self.cv.growth = growth::diff(base, day, &sizes)
+                .into_iter()
+                .filter(|(_, (d, _))| d.abs() >= growth::MIN_SHOWN_KB)
+                .collect();
+        }
+    }
+
+    /// `,`: edit the remembered settings.
+    fn open_settings(&mut self) {
+        let a = &self.args;
+        self.modal = Modal::Settings {
+            sel: 0,
+            vals: [
+                a.min_mb as f64,
+                a.days as f64,
+                a.large_mb as f64,
+                a.interval,
+            ],
+        };
+    }
+
+    fn key_settings(&mut self, k: KeyEvent, mut sel: usize, mut vals: [f64; 4]) {
+        let step = |v: f64, choices: &[f64], up: bool| -> f64 {
+            if up {
+                choices.iter().copied().find(|c| *c > v + 1e-9).unwrap_or(v)
+            } else {
+                choices
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|c| *c < v - 1e-9)
+                    .unwrap_or(v)
+            }
+        };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.flash("Settings not changed.");
+                return;
+            }
+            KeyCode::Enter => {
+                let [min_mb, days, large_mb, interval] = vals;
+                self.args.min_mb = min_mb as u64;
+                self.args.days = days as u64;
+                self.args.large_mb = large_mb as u64;
+                self.cfg.min_mb = Some(min_mb as u64);
+                self.cfg.days = Some(days as u64);
+                self.cfg.large_mb = Some(large_mb as u64);
+                self.cfg.interval = Some(interval);
+                self.save_cfg();
+                self.flash(
+                    "Saved. The size filter applies now; days, large files and sampling on the next start.",
+                );
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => sel = (sel + SETTINGS.len() - 1) % SETTINGS.len(),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => sel = (sel + 1) % SETTINGS.len(),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                vals[sel] = step(vals[sel], SETTINGS[sel].2, true)
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
+                vals[sel] = step(vals[sel], SETTINGS[sel].2, false)
+            }
+            _ => {}
+        }
+        self.modal = Modal::Settings { sel, vals };
+    }
 
     /// `/` filter: every word of the search appears in the label or path (any case).
     pub fn matches(&self, label: &str, path: &str) -> bool {
@@ -686,21 +901,28 @@ impl App {
 
     pub fn clean_visible(&self) -> Vec<Arc<Item>> {
         if self.cv.sub == DUPES {
-            // group order (most wasted first), kept copy first in each group: no sorting
+            // group order (most wasted first), kept copy first in each group: no sorting;
+            // a group is hidden when any of its copies is
             let lvl = FILTERS[self.cv.filter];
-            return self
-                .cv
-                .dup
-                .lock()
-                .unwrap()
+            let d = self.cv.dup.lock().unwrap();
+            let hidden_groups: std::collections::HashSet<usize> = d
                 .items
                 .iter()
-                .filter(|it| {
+                .zip(&d.group_of)
+                .filter(|(it, _)| self.is_hidden(&it.path))
+                .map(|(_, g)| *g)
+                .collect();
+            return d
+                .items
+                .iter()
+                .zip(&d.group_of)
+                .filter(|(it, g)| {
                     !it.gone()
                         && lvl.is_none_or(|l| it.level() == l)
                         && self.matches(&it.label, &it.path)
+                        && (self.cv.show_hidden || !hidden_groups.contains(*g))
                 })
-                .cloned()
+                .map(|(it, _)| it.clone())
                 .collect();
         }
         let (items, minkb): (Vec<Arc<Item>>, u64) = if self.cv.sub == BROWSE {
@@ -737,6 +959,7 @@ impl App {
                     && it.kb().is_none_or(|k| k >= minkb)
                     && lvl.is_none_or(|l| it.level() == l)
                     && self.matches(&it.label, &it.path)
+                    && (self.cv.show_hidden || !self.is_hidden(&it.path))
             })
             .collect();
         // Sizes and levels are atomics that scanner threads update during the sort; a key that
@@ -745,6 +968,12 @@ impl App {
             "size" => out
                 .sort_by_cached_key(|i| std::cmp::Reverse(i.kb().map(|k| k as i128).unwrap_or(-1))),
             "name" => out.sort_by_cached_key(|i| i.label.to_lowercase()),
+            "growth" => out.sort_by_cached_key(|i| {
+                (
+                    std::cmp::Reverse(self.cv.growth.get(&i.path).map(|g| g.0).unwrap_or(i64::MIN)),
+                    std::cmp::Reverse(i.kb().unwrap_or(0)),
+                )
+            }),
             _ => out.sort_by_cached_key(|i| (i.level(), std::cmp::Reverse(i.kb().unwrap_or(0)))),
         }
         out
@@ -947,6 +1176,10 @@ impl App {
                 return;
             }
             Modal::Info { .. } => return,
+            Modal::Settings { sel, vals } => {
+                self.key_settings(k, sel, vals);
+                return;
+            }
             Modal::Run(mut rv) => {
                 let done = rv.job.is_done();
                 let ctrl_c =
@@ -1069,6 +1302,7 @@ impl App {
             KeyCode::Char('?') => self.help(),
             KeyCode::Char('T') => self.ask_empty_trash(),
             KeyCode::Char('t') => self.pick_theme(),
+            KeyCode::Char(',') => self.open_settings(),
             _ => match self.tab {
                 T_DASH => self.key_dash(k),
                 T_CLEAN => self.key_clean(k),
@@ -1239,8 +1473,29 @@ impl App {
                         .status();
                 }
             }
-            KeyCode::Char('f') => self.cv.filter = (self.cv.filter + 1) % FILTERS.len(),
-            KeyCode::Char('s') => self.cv.sort = (self.cv.sort + 1) % SORTS.len(),
+            KeyCode::Char('f') => {
+                self.cv.filter = (self.cv.filter + 1) % FILTERS.len();
+                self.cfg.clean_filter = Some(self.cv.filter);
+                self.save_cfg();
+            }
+            KeyCode::Char('s') => {
+                self.cv.sort = (self.cv.sort + 1) % SORTS.len();
+                self.cfg.clean_sort = Some(self.cv.sort);
+                self.save_cfg();
+            }
+            KeyCode::Char('H') => {
+                if let Some(it) = cur {
+                    self.toggle_hidden(&it);
+                }
+            }
+            KeyCode::Char('.') => {
+                self.cv.show_hidden = !self.cv.show_hidden;
+                self.flash(if self.cv.show_hidden {
+                    "Showing hidden items too (H unhides)."
+                } else {
+                    "Hidden items are hidden again."
+                });
+            }
             KeyCode::Char('r') => {
                 if let Some(it) = cur {
                     cleaner::measure(&it);
@@ -1419,10 +1674,24 @@ impl App {
             return;
         }
         match k.code {
-            KeyCode::Char('c') => self.pv.sort = ProcSort::Cpu,
-            KeyCode::Char('m') => self.pv.sort = ProcSort::Mem,
-            KeyCode::Char('p') => self.pv.sort = ProcSort::Pid,
-            KeyCode::Char('n') => self.pv.sort = ProcSort::Name,
+            KeyCode::Char(c @ ('c' | 'm' | 'p' | 'n')) => {
+                self.pv.sort = match c {
+                    'm' => ProcSort::Mem,
+                    'p' => ProcSort::Pid,
+                    'n' => ProcSort::Name,
+                    _ => ProcSort::Cpu,
+                };
+                self.cfg.proc_sort = Some(
+                    match c {
+                        'm' => "mem",
+                        'p' => "pid",
+                        'n' => "name",
+                        _ => "cpu",
+                    }
+                    .into(),
+                );
+                self.save_cfg();
+            }
             KeyCode::Char('u') => self.pv.mine_only = !self.pv.mine_only,
             KeyCode::Char('/') => {
                 self.pv.editing = true;
@@ -2132,7 +2401,7 @@ impl App {
 
     fn help(&mut self) {
         let mut lines: Vec<String> = vec![
-            "Global:  1-5 / Tab  switch tab   t  theme   ?  help   T  empty Trash   q  quit".into(),
+            "Global:  1-6 / Tab  switch tab   t  theme   ,  settings   ?  help   T  empty Trash   q  quit".into(),
             String::new(),
         ];
         let tab: &[&str] = match self.tab {
@@ -2153,6 +2422,8 @@ impl App {
                 "  Browse: v  treemap / list",
                 "  History: what mac-doctor moved to the Trash.  u/Enter  put back (asks first)  o  show in Finder",
                 "  /  search in any view (words, any case)   Esc  clear the search",
+                "  H  hide this item for good (Duplicates: its group's folder)   .  show hidden",
+                "  s  sort size / name / level / growth (vs a snapshot about a week old)",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
                 "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
                 "",
@@ -2576,6 +2847,7 @@ impl App {
     /// Called every loop turn: finishes an in-app run once its commands are done.
     pub fn tick(&mut self) {
         self.tick_dupes();
+        self.tick_growth();
         if self.tab == T_CLEAN && self.cv.sub == HISTORY && self.cv.history_stale {
             self.refresh_history();
         }
