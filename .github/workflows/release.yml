@@ -24,11 +24,12 @@ jobs:
   # Gates. Nothing is published, and the tap is not touched, unless all of
   # them pass on the tagged commit.
 
-  # The tag is on main, matches Cargo.toml, and the tagged source passes the
-  # same fmt, clippy and tests as CI (built without CI's cache).
+  # The tag is on main, matches Cargo.toml, and the source is formatted. On
+  # Linux: macOS runners are scarce (jobs waiting for one get cancelled), so
+  # only the build job uses one, and runs clippy and the tests there.
   source:
-    name: tag, fmt, clippy, test
-    runs-on: macos-latest
+    name: tag, notes, fmt
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,16 +60,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Format
         run: cargo fmt --all --check
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
 
   # cargo audit, cargo deny and zizmor (security.yml): no release with a
   # known vulnerability, a yanked crate, a license outside deny.toml, a crate
@@ -111,10 +106,11 @@ jobs:
             exit 1
           fi
 
-  # Both macOS targets on one macOS runner. The job then installs the release
-  # formula pointed at its own archives, before anything is published.
+  # The one macOS job: the same clippy and tests as CI on the tagged source
+  # (built without CI's cache), then both targets, then it installs the
+  # release formula pointed at its own archives, before anything is published.
   build:
-    name: build macos
+    name: clippy, test, build (macos)
     runs-on: macos-latest
     # Signs where each archive was built (Sigstore, through GitHub), so the
     # release job and anyone downloading can check it came from this workflow.
@@ -135,7 +131,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
 
       # The archives are named after Cargo.toml's version; on a tag, the
       # source job has checked that the tag matches it.

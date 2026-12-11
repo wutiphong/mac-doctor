@@ -25,7 +25,7 @@ brew install wutiphong/tap/mac-doctor
 
 From source (Rust stable):
 ```bash
-cargo install --git https://github.com/wutiphong/mac-doctor
+cargo install --git https://github.com/wutiphong/macdoctor
 ```
 
 ## Use

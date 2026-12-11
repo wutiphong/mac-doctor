@@ -10,7 +10,7 @@ set -euo pipefail
 
 version=${1:?usage: formula.sh VERSION DIR}
 dir=${2:?usage: formula.sh VERSION DIR}
-repo=${MAC_DOCTOR_REPO:-wutiphong/mac-doctor}
+repo=${MAC_DOCTOR_REPO:-${GITHUB_REPOSITORY:-wutiphong/macdoctor}}
 # Where the archives are; the release workflow points this at a local folder
 # (file://...) to install the formula before anything is published.
 base=${MAC_DOCTOR_BASE_URL:-https://github.com/$repo/releases/download/v$version}

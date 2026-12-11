@@ -28,7 +28,7 @@ so a fake HOME never sends files to the real user's Trash.
   brew-installs the formula from `packaging/homebrew/formula.sh`, publishes the GitHub Release
   (pre-release for `-` tags) with notes from `packaging/release-notes.sh`, and the `tap` job
   (environment `release`, approval + `TAP_GITHUB_TOKEN`) commits `Formula/mac-doctor.rb` to
-  wutiphong/homebrew-tap. Dry run: Actions > Release > Run workflow on a branch.
+  wutiphong/homebrew-tap. Dry run: Actions > Release > Run workflow (on main).
 - CI (`ci.yml`) runs on macOS: tests need launchctl, sh and macOS paths.
 
 ## Hard rules

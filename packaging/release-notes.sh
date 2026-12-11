@@ -27,7 +27,7 @@ if [ -z "$prev" ]; then
     prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
   fi
 fi
-repo=${GITHUB_REPOSITORY:-wutiphong/mac-doctor}
+repo=${GITHUB_REPOSITORY:-wutiphong/macdoctor}
 range=${prev:+$prev..}$tag
 
 new=""
