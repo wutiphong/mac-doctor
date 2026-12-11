@@ -8,7 +8,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::Args;
+use crate::btm::{self, BtmItem};
 use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
+use crate::ext::{self, ExtItem};
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
 use crate::metrics::{self, Metrics, ProcInfo};
@@ -195,6 +197,10 @@ pub struct ProcView {
 }
 
 pub const START_FILTERS: [&str; 3] = ["all", "running", "problems"];
+pub const START_SUBS: [&str; 3] = ["Launch agents", "Login items", "Extensions"];
+pub const S_AGENTS: usize = 0;
+pub const S_LOGIN: usize = 1;
+pub const S_EXT: usize = 2;
 
 pub struct StartupView {
     pub items: Arc<Mutex<Vec<StartupItem>>>,
@@ -202,6 +208,15 @@ pub struct StartupView {
     pub started: bool,
     pub filter: usize,
     pub pos: Pos,
+    /// Launch agents / Login items / Extensions
+    pub sub: usize,
+    /// Err: sfltool missing or its output not understood (view shows why)
+    pub login: Arc<Mutex<Result<Vec<BtmItem>, String>>>,
+    pub exts: Arc<Mutex<Vec<ExtItem>>>,
+    pub pos_l: Pos,
+    pub pos_x: Pos,
+    /// Extensions: also list macOS's own (read-only)
+    pub show_apple: bool,
 }
 
 pub struct MaintView {
@@ -355,6 +370,12 @@ impl App {
                 started: false,
                 filter: 0,
                 pos: Pos::default(),
+                sub: S_AGENTS,
+                login: Arc::new(Mutex::new(Ok(Vec::new()))),
+                exts: Default::default(),
+                pos_l: Pos::default(),
+                pos_x: Pos::default(),
+                show_apple: false,
             },
             mv: MaintView {
                 sub: 0,
@@ -435,8 +456,10 @@ impl App {
         if self.sv.loading.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (items, loading, ctx, uid) = (
+        let (items, login, exts, loading, ctx, uid) = (
             self.sv.items.clone(),
+            self.sv.login.clone(),
+            self.sv.exts.clone(),
             self.sv.loading.clone(),
             self.ctx,
             self.uid,
@@ -445,6 +468,10 @@ impl App {
             let _done = util::ClearOnDrop(loading); // also if the scan panics
             let r = startup::scan(ctx, uid);
             *items.lock().unwrap() = r;
+            let l = btm::scan(uid);
+            *login.lock().unwrap() = l;
+            let x = ext::scan();
+            *exts.lock().unwrap() = x;
         });
     }
 
@@ -588,6 +615,17 @@ impl App {
             ProcSort::Name => v.sort_by_key(|p| p.name.to_lowercase()),
         }
         v
+    }
+
+    pub fn login_visible(&self) -> Vec<BtmItem> {
+        self.sv.login.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    pub fn ext_visible(&self) -> Vec<ExtItem> {
+        let v = self.sv.exts.lock().unwrap().clone();
+        v.into_iter()
+            .filter(|e| self.sv.show_apple || !e.apple())
+            .collect()
     }
 
     pub fn startup_visible(&self) -> Vec<StartupItem> {
@@ -1163,6 +1201,147 @@ impl App {
     }
 
     fn key_start(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('[') | KeyCode::Char(']') => {
+                let n = START_SUBS.len();
+                self.sv.sub = if k.code == KeyCode::Char(']') {
+                    (self.sv.sub + 1) % n
+                } else {
+                    (self.sv.sub + n - 1) % n
+                };
+                return;
+            }
+            KeyCode::Char('r') => {
+                self.rescan_startup();
+                return;
+            }
+            _ => {}
+        }
+        match self.sv.sub {
+            S_LOGIN => self.key_login(k),
+            S_EXT => self.key_ext(k),
+            _ => self.key_agents(k),
+        }
+    }
+
+    fn key_login(&mut self, k: KeyEvent) {
+        let vis = self.login_visible();
+        let keys: Vec<String> = vis.iter().map(|i| i.identifier.clone()).collect();
+        let cur_idx = self.sv.pos_l.sync_for_key(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.sv.pos_l.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                let Some(it) = cur else { return };
+                self.modal = Modal::Detail {
+                    title: it.name.clone(),
+                    rows: it.details(),
+                    scroll: 0,
+                };
+            }
+            KeyCode::Char('o') => {
+                let _ = std::process::Command::new("open")
+                    .arg(btm::SETTINGS_URL)
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            KeyCode::Char(' ') | KeyCode::Char('e') => {
+                let Some(it) = cur else { return };
+                self.flash(if it.managed {
+                    "Company-managed / security software - not changeable here."
+                } else if it.legacy() {
+                    "Legacy agent: turn it off in the Launch agents view ([), or in System Settings (o)."
+                } else {
+                    "macOS has no command for this: press o for System Settings > Login Items."
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn key_ext(&mut self, k: KeyEvent) {
+        let vis = self.ext_visible();
+        let keys: Vec<String> = vis
+            .iter()
+            .map(|i| format!("{}{}", if i.system { "sys:" } else { "" }, i.id))
+            .collect();
+        let cur_idx = self.sv.pos_x.sync_for_key(&keys);
+        let cur = cur_idx.map(|i| vis[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.sv.pos_x.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('a') => {
+                self.sv.show_apple = !self.sv.show_apple;
+                self.flash(if self.sv.show_apple {
+                    "Showing macOS's own extensions too (read-only)."
+                } else {
+                    "Hiding macOS's own extensions."
+                });
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                let Some(it) = cur else { return };
+                self.modal = Modal::Detail {
+                    title: it.name.clone(),
+                    rows: it.details(),
+                    scroll: 0,
+                };
+            }
+            KeyCode::Char('o') => {
+                if let Some(it) = cur.filter(|i| !i.path.is_empty()) {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&it.path)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Char('e') => {
+                let Some(it) = cur else { return };
+                if let Some(why) = it.refusal() {
+                    self.flash(why);
+                    return;
+                }
+                let cmd = it.toggle_cmd();
+                let verb = if it.enabled() { "Turn off" } else { "Turn on" };
+                let mut lines = vec![
+                    format!("{} {} ({})", verb, it.name, it.kind()),
+                    format!(
+                        "From: {}",
+                        if it.parent.is_empty() {
+                            "?"
+                        } else {
+                            &it.parent
+                        }
+                    ),
+                    String::new(),
+                    "Command:".into(),
+                    format!("   $ {}", cmd.display()),
+                    String::new(),
+                    "Reversible: press Space again to undo.".into(),
+                ];
+                if it.enabled() {
+                    lines.push("The app keeps working; only this extension stops.".into());
+                }
+                self.confirm(
+                    format!("{} extension?", verb),
+                    lines,
+                    Action::Run {
+                        cmds: vec![cmd],
+                        then: Then::RescanStartup,
+                        how: RunIn::Quiet,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn key_agents(&mut self, k: KeyEvent) {
         let vis = self.startup_visible();
         let keys: Vec<String> = vis.iter().map(|i| i.plist.clone()).collect();
         let cur_idx = self.sv.pos.sync_for_key(&keys);
@@ -1172,7 +1351,6 @@ impl App {
             return;
         }
         match k.code {
-            KeyCode::Char('r') => self.rescan_startup(),
             KeyCode::Char('f') => self.sv.filter = (self.sv.filter + 1) % START_FILTERS.len(),
             KeyCode::Char('o') => {
                 if let Some(it) = cur {
@@ -1422,9 +1600,14 @@ impl App {
                 "  Other users' processes use sudo. Core macOS and security agents are refused.",
             ],
             T_START => &[
-                "Startup items (launchd):",
-                "  Enter  details (launchctl print)   Space  disable/enable (reversible)   d  remove own agent",
-                "  f  filter all/running/problems   o  reveal plist   r  rescan",
+                "Startup:   [ ]  switch view (Launch agents, Login items, Extensions)   r  rescan",
+                "  Launch agents (launchd):",
+                "    Enter  details (launchctl print)   Space  disable/enable (reversible)   d  remove own agent",
+                "    f  filter all/running/problems   o  reveal plist",
+                "  Login items (Background Task Management, read-only):",
+                "    Enter  details   o  open System Settings > Login Items (macOS has no command to toggle them)",
+                "  Extensions (pluginkit / system extensions):",
+                "    Enter  details   Space  turn off/on (pluginkit -e ignore|use)   a  show macOS's own   o  reveal",
                 "  ORPHAN = the program it starts no longer exists (app was deleted).",
                 "  Company-managed security agents can't be changed here.",
             ],
