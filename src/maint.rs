@@ -638,7 +638,7 @@ const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Fram
 
 /// Maintenance task handled by the app (writes / removes a LaunchAgent), not by commands.
 pub const SCHEDULE_TASK: &str = "Daily check notification";
-pub const CHECK_LABEL: &str = "local.mac-doctor.check";
+pub const CHECK_LABEL: &str = "local.macdoctor.check";
 pub const CHECK_HOUR: i64 = 10;
 
 pub fn check_plist_path(ctx: &Ctx) -> String {
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn check_agent_and_summary() {
-        let v = check_plist("/opt/md/mac-doctor");
+        let v = check_plist("/opt/md/macdoctor");
         let d = v.as_dictionary().unwrap();
         assert_eq!(d["Label"].as_string(), Some(CHECK_LABEL));
         let args: Vec<&str> = d["ProgramArguments"]
@@ -1045,7 +1045,7 @@ mod tests {
             .iter()
             .filter_map(|a| a.as_string())
             .collect();
-        assert_eq!(args, ["/opt/md/mac-doctor", "--check"]);
+        assert_eq!(args, ["/opt/md/macdoctor", "--check"]);
         let cal = d["StartCalendarInterval"].as_dictionary().unwrap();
         assert_eq!(cal["Hour"].as_signed_integer(), Some(CHECK_HOUR));
         let ok = vec![

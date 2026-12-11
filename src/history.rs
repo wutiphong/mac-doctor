@@ -1,6 +1,6 @@
-//! History of what mac-doctor moved to the Trash, and putting things back.
+//! History of what macdoctor moved to the Trash, and putting things back.
 //!
-//! One line per item in `~/Library/Application Support/mac-doctor/history.tsv`:
+//! One line per item in `~/Library/Application Support/macdoctor/history.tsv`:
 //! `time \t original path \t KB \t source \t name in ~/.Trash (or empty)`.
 //!
 //! ~/.Trash can't be listed without Full Disk Access, but a known name can be checked and
@@ -49,7 +49,7 @@ impl Status {
 }
 
 pub fn file(ctx: &Ctx) -> String {
-    ctx.lib("Application Support/mac-doctor/history.tsv")
+    ctx.lib("Application Support/macdoctor/history.tsv")
 }
 
 fn esc(s: &str) -> String {

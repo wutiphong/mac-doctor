@@ -1,4 +1,4 @@
-//! Remembered settings: `~/Library/Application Support/mac-doctor/config`, plain `key = value`
+//! Remembered settings: `~/Library/Application Support/macdoctor/config`, plain `key = value`
 //! lines (editable by hand; unknown keys are kept as they are). Command-line flags win over
 //! these; these win over the built-in defaults.
 
@@ -23,8 +23,20 @@ pub struct Config {
     pub other: Vec<String>,
 }
 
+/// The data folder was `mac-doctor` before the rename to macdoctor: move it once (a rename,
+/// nothing is deleted), unless the new one exists already.
+pub fn migrate_data_dir(ctx: &Ctx) -> Option<String> {
+    let old = ctx.lib("Application Support/mac-doctor");
+    let new = ctx.lib("Application Support/macdoctor");
+    if !crate::safety::lexists(&old) || crate::safety::lexists(&new) {
+        return None;
+    }
+    std::fs::rename(&old, &new).ok()?;
+    Some(new)
+}
+
 pub fn file(ctx: &Ctx) -> String {
-    ctx.lib("Application Support/mac-doctor/config")
+    ctx.lib("Application Support/macdoctor/config")
 }
 
 pub fn parse(text: &str) -> Config {
@@ -71,7 +83,7 @@ pub fn parse(text: &str) -> Config {
 }
 
 pub fn render(c: &Config) -> String {
-    let mut s = String::from("# mac-doctor settings (command-line flags override these)\n");
+    let mut s = String::from("# macdoctor settings (command-line flags override these)\n");
     let mut kv = |k: &str, v: Option<String>| {
         if let Some(v) = v {
             s.push_str(&format!("{} = {}\n", k, v));
@@ -127,6 +139,22 @@ mod tests {
         assert!(c.other.iter().any(|l| l.contains("future_key")));
         let again = parse(&render(&c));
         assert_eq!(again, c);
+    }
+
+    #[test]
+    fn moves_the_old_data_folder_once() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(d.path().to_str().unwrap());
+        let old = ctx.lib("Application Support/mac-doctor");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(format!("{}/config", old), "min_mb = 7\n").unwrap();
+        assert!(migrate_data_dir(&ctx).is_some());
+        assert_eq!(load(&ctx).min_mb, Some(7));
+        assert!(!crate::safety::lexists(&old));
+        // a new folder is never replaced
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(migrate_data_dir(&ctx).is_none());
+        assert!(crate::safety::lexists(&old));
     }
 
     #[test]

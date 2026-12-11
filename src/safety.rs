@@ -196,12 +196,12 @@ pub fn lexists(p: &str) -> bool {
 pub enum TrashMode {
     /// /usr/bin/trash, then Finder (supports Put Back), then rename into ~/.Trash.
     System,
-    /// Only rename into ~/.Trash. Used by tests and MAC_DOCTOR_TRASH=rename.
+    /// Only rename into ~/.Trash. Used by tests and MACDOCTOR_TRASH=rename.
     RenameOnly,
 }
 
 pub fn trash_mode() -> TrashMode {
-    match std::env::var("MAC_DOCTOR_TRASH").as_deref() {
+    match std::env::var("MACDOCTOR_TRASH").as_deref() {
         Ok("rename") => TrashMode::RenameOnly,
         _ => TrashMode::System,
     }

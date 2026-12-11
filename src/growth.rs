@@ -1,5 +1,5 @@
 //! "What grew": a size snapshot of the Cleaner's candidates per day in
-//! `~/Library/Application Support/mac-doctor/sizes.tsv` (`day \t KB \t path`, 35 days kept),
+//! `~/Library/Application Support/macdoctor/sizes.tsv` (`day \t KB \t path`, 35 days kept),
 //! compared with the snapshot closest to a week before. Snapshots come from the app (after a
 //! scan) and from `--check` (the daily LaunchAgent), so history builds up without opening it.
 
@@ -20,7 +20,7 @@ pub const MIN_SHOWN_KB: i64 = 100 * 1024;
 pub type Snapshots = BTreeMap<i64, HashMap<String, u64>>;
 
 pub fn file(ctx: &Ctx) -> String {
-    ctx.lib("Application Support/mac-doctor/sizes.tsv")
+    ctx.lib("Application Support/macdoctor/sizes.tsv")
 }
 
 pub fn today() -> i64 {

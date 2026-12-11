@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Print the Homebrew formula for a mac-doctor release.
+# Print the Homebrew formula for a macdoctor release.
 #
-#   packaging/homebrew/formula.sh VERSION DIR > mac-doctor.rb
+#   packaging/homebrew/formula.sh VERSION DIR > macdoctor.rb
 #
 # VERSION is the release version without the leading v (0.1.0-alpha.1). DIR
 # holds the release archives' checksum files,
-# mac-doctor-vVERSION-TARGET.tar.gz.sha256, as the release workflow uploads them.
+# macdoctor-vVERSION-TARGET.tar.gz.sha256, as the release workflow uploads them.
 set -euo pipefail
 
 version=${1:?usage: formula.sh VERSION DIR}
 dir=${2:?usage: formula.sh VERSION DIR}
-repo=${MAC_DOCTOR_REPO:-${GITHUB_REPOSITORY:-wutiphong/macdoctor}}
+repo=${MACDOCTOR_REPO:-${GITHUB_REPOSITORY:-wutiphong/macdoctor}}
 # Where the archives are; the release workflow points this at a local folder
 # (file://...) to install the formula before anything is published.
-base=${MAC_DOCTOR_BASE_URL:-https://github.com/$repo/releases/download/v$version}
+base=${MACDOCTOR_BASE_URL:-https://github.com/$repo/releases/download/v$version}
 
 targets=(aarch64-apple-darwin x86_64-apple-darwin)
 
@@ -21,21 +21,21 @@ targets=(aarch64-apple-darwin x86_64-apple-darwin)
 # the subshell, and the formula would be printed with an empty sha256.
 missing=0
 for t in "${targets[@]}"; do
-  f="$dir/mac-doctor-v$version-$t.tar.gz.sha256"
+  f="$dir/macdoctor-v$version-$t.tar.gz.sha256"
   [[ -s $f ]] || { echo "missing $f" >&2; missing=1; }
 done
 ((missing == 0)) || exit 1
 
 sha() {
-  cut -d' ' -f1 "$dir/mac-doctor-v$version-$1.tar.gz.sha256"
+  cut -d' ' -f1 "$dir/macdoctor-v$version-$1.tar.gz.sha256"
 }
 
 url() {
-  echo "$base/mac-doctor-v$version-$1.tar.gz"
+  echo "$base/macdoctor-v$version-$1.tar.gz"
 }
 
 cat <<FORMULA
-class MacDoctor < Formula
+class Macdoctor < Formula
   desc "Terminal system doctor for macOS: cleanup, processes, startup items, health"
   homepage "https://github.com/$repo"
   license "MIT"
@@ -55,11 +55,11 @@ class MacDoctor < Formula
   end
 
   def install
-    bin.install "mac-doctor"
+    bin.install "macdoctor"
   end
 
   test do
-    assert_match "mac-doctor #{version}", shell_output("#{bin}/mac-doctor --version")
+    assert_match "macdoctor #{version}", shell_output("#{bin}/macdoctor --version")
   end
 end
 FORMULA

@@ -211,7 +211,7 @@ impl Drop for BrowseLevel {
 pub struct CleanerView {
     pub sub: usize,
     pub pos: [Pos; 7],
-    /// what mac-doctor moved to the Trash (newest first) with its status, reloaded when stale
+    /// what macdoctor moved to the Trash (newest first) with its status, reloaded when stale
     pub history: Vec<(history::Entry, history::Status)>,
     pub history_stale: bool,
     /// `/` text filter for every Cleaner view; `searching` while typing it
@@ -2420,7 +2420,7 @@ impl App {
                 "    Desktop, Movies, Music, Pictures. Esc or leaving the view stops it; r scans again.",
                 "    a  select every extra copy   K  keep this copy instead (one per group is always kept)",
                 "  Browse: v  treemap / list",
-                "  History: what mac-doctor moved to the Trash.  u/Enter  put back (asks first)  o  show in Finder",
+                "  History: what macdoctor moved to the Trash.  u/Enter  put back (asks first)  o  show in Finder",
                 "  /  search in any view (words, any case)   Esc  clear the search",
                 "  H  hide this item for good (Duplicates: its group's folder)   .  show hidden",
                 "  s  sort size / name / level / growth (vs a snapshot about a week old)",

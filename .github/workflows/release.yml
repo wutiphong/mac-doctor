@@ -5,7 +5,7 @@ name: Release
 # Run it by hand (workflow_dispatch) on a branch for a dry run: it builds and
 # brew-checks the archives, and publishes nothing.
 #
-# Same pipeline as wutiphong/podlight, macOS only: mac-doctor reads macOS-only
+# Same pipeline as wutiphong/podlight, macOS only: macdoctor reads macOS-only
 # interfaces (launchctl, pmset, the Trash, Spotlight...).
 on:
   push:
@@ -159,7 +159,7 @@ jobs:
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
           for t in ${TARGETS//,/ }; do
-            bin=target/$t/release/mac-doctor
+            bin=target/$t/release/macdoctor
             case $t in
               aarch64-apple-darwin) want=arm64 ;;
               x86_64-apple-darwin) want=x86_64 ;;
@@ -167,16 +167,16 @@ jobs:
             file "$bin"
             file "$bin" | grep -q "$want" || { echo "not a $t binary" >&2; exit 1; }
             if [ "$host" = "$t" ]; then
-              "$bin" --version | grep -Fx "mac-doctor $VERSION"
+              "$bin" --version | grep -Fx "macdoctor $VERSION"
             fi
           done
 
       - name: Package
         run: |
           for t in ${TARGETS//,/ }; do
-            name=mac-doctor-v$VERSION-$t
+            name=macdoctor-v$VERSION-$t
             mkdir "$name"
-            cp "target/$t/release/mac-doctor" README.md LICENSE "$name/"
+            cp "target/$t/release/macdoctor" README.md LICENSE "$name/"
             # Flat archive: Homebrew finds the binary at the top level.
             tar -czf "$name.tar.gz" -C "$name" .
             shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -188,26 +188,26 @@ jobs:
       # formula's URLs and checksums.
       - name: Install, test and audit the formula
         run: |
-          MAC_DOCTOR_BASE_URL="file://$PWD" packaging/homebrew/formula.sh "$VERSION" . > local.rb
-          brew tap-new --no-git mac-doctor-check/local
+          MACDOCTOR_BASE_URL="file://$PWD" packaging/homebrew/formula.sh "$VERSION" . > local.rb
+          brew tap-new --no-git macdoctor-check/local
           # Newer Homebrew refuses formulas from a tap it was not told to trust.
-          if brew commands | grep -qx trust; then brew trust mac-doctor-check/local; fi
-          tap=$(brew --repository mac-doctor-check/local)
+          if brew commands | grep -qx trust; then brew trust macdoctor-check/local; fi
+          tap=$(brew --repository macdoctor-check/local)
           mkdir -p "$tap/Formula"
-          cp local.rb "$tap/Formula/mac-doctor.rb"
-          brew install mac-doctor-check/local/mac-doctor
-          brew test mac-doctor-check/local/mac-doctor
-          brew audit --strict --formula mac-doctor-check/local/mac-doctor
-          "$(brew --prefix)/bin/mac-doctor" --version | grep -Fx "mac-doctor $VERSION"
+          cp local.rb "$tap/Formula/macdoctor.rb"
+          brew install macdoctor-check/local/macdoctor
+          brew test macdoctor-check/local/macdoctor
+          brew audit --strict --formula macdoctor-check/local/macdoctor
+          "$(brew --prefix)/bin/macdoctor" --version | grep -Fx "macdoctor $VERSION"
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: mac-doctor-*.tar.gz
+          subject-path: macdoctor-*.tar.gz
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
-          path: mac-doctor-*.tar.gz*
+          path: macdoctor-*.tar.gz*
 
   release:
     needs: [source, security, alerts, build]
@@ -229,7 +229,7 @@ jobs:
           merge-multiple: true
 
       - name: Write the Homebrew formula
-        run: packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/mac-doctor.rb
+        run: packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/macdoctor.rb
 
       # Before anything is published: each archive must match its checksum,
       # hold exactly the expected files, and carry this repository's build
@@ -241,16 +241,16 @@ jobs:
         run: |
           cd dist
           sha256sum -c ./*.sha256
-          want=$(printf '%s\n' ./ ./LICENSE ./README.md ./mac-doctor | LC_ALL=C sort)
+          want=$(printf '%s\n' ./ ./LICENSE ./README.md ./macdoctor | LC_ALL=C sort)
           for f in ./*.tar.gz; do
             got=$(tar -tzf "$f" | LC_ALL=C sort)
             [ "$got" = "$want" ] || { echo "$f holds:" >&2; echo "$got" >&2; exit 1; }
             gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           done
           prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/"
-          bad=$(grep -oE 'url "[^"]*"' mac-doctor.rb | grep -v "url \"$prefix" || true)
+          bad=$(grep -oE 'url "[^"]*"' macdoctor.rb | grep -v "url \"$prefix" || true)
           [ -z "$bad" ] || { echo "formula points elsewhere: $bad" >&2; exit 1; }
-          diff <(grep -oE 'sha256 "[0-9a-f]{64}"' mac-doctor.rb | cut -d'"' -f2 | sort) <(cut -d' ' -f1 ./*.sha256 | sort)
+          diff <(grep -oE 'sha256 "[0-9a-f]{64}"' macdoctor.rb | cut -d'"' -f2 | sort) <(cut -d' ' -f1 ./*.sha256 | sort)
 
       # What changed since the previous tag. GitHub's generated notes list
       # pull requests, and changes here are merged locally without one.
@@ -269,7 +269,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: formula
-          path: dist/mac-doctor.rb
+          path: dist/macdoctor.rb
 
   # The checked formula is committed to the tap with TAP_GITHUB_TOKEN (a
   # token that can write only to wutiphong/homebrew-tap). The secret lives in
@@ -292,10 +292,10 @@ jobs:
         run: |
           git clone "https://x-access-token:$TAP_TOKEN@github.com/wutiphong/homebrew-tap.git" tap
           mkdir -p tap/Formula
-          cp mac-doctor.rb tap/Formula/mac-doctor.rb
+          cp macdoctor.rb tap/Formula/macdoctor.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/mac-doctor.rb
-          git commit -m "mac-doctor $GITHUB_REF_NAME"
+          git add Formula/macdoctor.rb
+          git commit -m "macdoctor $GITHUB_REF_NAME"
           git push

@@ -293,7 +293,7 @@ mod tests {
     /// A post on a (private, test-only) name arrives on the descriptor as its token.
     #[test]
     fn notify_post_reaches_descriptor() {
-        let name = format!("dev.mac-doctor.test.{}", std::process::id());
+        let name = format!("dev.macdoctor.test.{}", std::process::id());
         let leaked: &'static str = Box::leak(name.into_boxed_str());
         let (fd, toks) = register(&[leaked]).expect("register");
         let c = CString::new(leaked).unwrap();

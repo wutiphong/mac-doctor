@@ -1,4 +1,4 @@
-# mac-doctor
+# macdoctor
 
 Rust TUI "system doctor" for macOS: live resources, disk cleanup, processes, startup items,
 health checks and maintenance tasks.
@@ -6,19 +6,19 @@ health checks and maintenance tasks.
 ## Build / run / test
 ```bash
 cargo build --release
-./target/release/mac-doctor                 # TUI
-./target/release/mac-doctor --quick         # skip large-file + app scans
-./target/release/mac-doctor --report        # one-shot text report, no TUI (read-only)
-./target/release/mac-doctor --check-updates # also check Sparkle app feeds online (Maintenance > Updates)
-./target/release/mac-doctor --check         # health checks, print WARN/FAIL, macOS notification if any
+./target/release/macdoctor                 # TUI
+./target/release/macdoctor --quick         # skip large-file + app scans
+./target/release/macdoctor --report        # one-shot text report, no TUI (read-only)
+./target/release/macdoctor --check-updates # also check Sparkle app feeds online (Maintenance > Updates)
+./target/release/macdoctor --check         # health checks, print WARN/FAIL, macOS notification if any
 cargo test                                  # unit + safety regression tests (fake HOME in tempdirs)
 cargo clippy --release                      # keep at 0 warnings
 ```
 TUI smoke test without touching real files (drive it with tmux send-keys / capture-pane):
 ```bash
-HOME=/path/to/fakehome MAC_DOCTOR_TRASH=rename ./target/release/mac-doctor --min-mb 0 --quick
+HOME=/path/to/fakehome MACDOCTOR_TRASH=rename ./target/release/macdoctor --min-mb 0 --quick
 ```
-`MAC_DOCTOR_TRASH=rename` forces rename-into-`$HOME/.Trash` (no `/usr/bin/trash`, no Finder),
+`MACDOCTOR_TRASH=rename` forces rename-into-`$HOME/.Trash` (no `/usr/bin/trash`, no Finder),
 so a fake HOME never sends files to the real user's Trash.
 
 ## Release
@@ -27,7 +27,7 @@ so a fake HOME never sends files to the real user's Trash.
   only) gates on fmt/clippy/test, cargo audit/deny, zizmor and CodeQL, builds arm64 + x86_64,
   brew-installs the formula from `packaging/homebrew/formula.sh`, publishes the GitHub Release
   (pre-release for `-` tags) with notes from `packaging/release-notes.sh`, and the `tap` job
-  (environment `release`, approval + `TAP_GITHUB_TOKEN`) commits `Formula/mac-doctor.rb` to
+  (environment `release`, approval + `TAP_GITHUB_TOKEN`) commits `Formula/macdoctor.rb` to
   wutiphong/homebrew-tap. Dry run: Actions > Release > Run workflow (on main).
 - CI (`ci.yml`) runs on macOS: tests need launchctl, sh and macOS paths.
 
@@ -62,7 +62,7 @@ so a fake HOME never sends files to the real user's Trash.
   to `run_in_terminal`.
 - `ui.rs` - ratatui drawing only. 6 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance, Network.
 - `theme.rs` - palettes (dark, light, terminal, claude) + shared styles; `t` opens a picker with live preview, saved in
-  `~/Library/Application Support/mac-doctor/theme`, `--theme` overrides. No colours in `ui.rs`.
+  `~/Library/Application Support/macdoctor/theme`, `--theme` overrides. No colours in `ui.rs`.
 - `safety.rs` - `Ctx` (HOME-derived paths), `can_trash()` (PROTECTED + PROTECTED_TREES,
   parent dirs resolved so symlinked folders can't escape), `move_to_trash()`
   (symlinks via rename only -> `/usr/bin/trash` -> Finder AppleScript -> rename).
@@ -118,13 +118,13 @@ so a fake HOME never sends files to the real user's Trash.
   "Suspicious launch items" (adware name list, program in /tmp or /Users/Shared or a hidden
   folder, unsigned per `codesign -v`). Points to Startup; never removes anything itself.
 - `history.rs` - Cleaner > History: every trash by the app (Clean, Uninstall, Duplicates, Remove
-  agent, daily check off) appended to `~/Library/Application Support/mac-doctor/history.tsv`
+  agent, daily check off) appended to `~/Library/Application Support/macdoctor/history.tsv`
   (`history::trash` wraps `move_to_trash`; a folder's contents = one summary line). ~/.Trash
   can't be listed without Full Disk Access but known names can be stat'ed/renamed: the plain
   name is recorded only if it wasn't taken before; a clash (`name HH-MM-SS-mmm.ext`) is found via
   Finder at put-back time. `u` puts back (never replaces an existing path).
 - Cleaner `/` search: words (any case) over label + path in every view; `App::matches`.
-- `config.rs` - remembered settings in `~/Library/Application Support/mac-doctor/config` (key = value,
+- `config.rs` - remembered settings in `~/Library/Application Support/macdoctor/config` (key = value,
   unknown lines kept): min_mb/days/large_mb/interval (`,` Settings modal; `main::parse_args` uses
   them only for flags not given on the command line), Cleaner filter/sort, Processes sort,
   `hide = <path>` (Cleaner `H`; hides the path and everything under it; Duplicates hides the
@@ -136,7 +136,7 @@ so a fake HOME never sends files to the real user's Trash.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--check` (`check_and_notify`, osascript notification with the text as argv). Task
   "Daily check notification" is handled by the app: writes/loads or unloads/trashes
-  `~/Library/LaunchAgents/local.mac-doctor.check.plist` (`<exe> --check` at 10:00). Privacy task:
+  `~/Library/LaunchAgents/local.macdoctor.check.plist` (`<exe> --check` at 10:00). Privacy task:
   Recent Items lists to the Trash via /usr/bin/trash (only listed with Full Disk Access) + QL cache;
   `--report` printer.
 
@@ -151,5 +151,5 @@ so a fake HOME never sends files to the real user's Trash.
 ## Ideas
 - Login items (Background Task Management) - needs `sfltool dumpbtm` (sudo).
 - App uninstaller: find leftovers (Containers, Application Support, Preferences) by bundle id.
-- Persist settings (thresholds, hidden items) in `~/Library/Application Support/mac-doctor`.
+- Persist settings (thresholds, hidden items) in `~/Library/Application Support/macdoctor`.
 - Signed/notarized universal binary + Homebrew tap.

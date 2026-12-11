@@ -33,7 +33,7 @@ use crate::util::Cmd;
 
 #[derive(Parser, Clone, Debug)]
 #[command(
-    name = "mac-doctor",
+    name = "macdoctor",
     version,
     about = "macOS system doctor: resources, disk cleanup, processes, startup items, maintenance"
 )]
@@ -70,7 +70,7 @@ pub struct Args {
 
 extern "C" fn ignore_signal(_: libc::c_int) {}
 
-/// Keeps Ctrl-C / Ctrl-\ from killing mac-doctor while a command runs in the terminal: the
+/// Keeps Ctrl-C / Ctrl-\ from killing macdoctor while a command runs in the terminal: the
 /// child still gets them (a handler, unlike SIG_IGN, is reset to the default on exec).
 struct SigGuard([libc::sighandler_t; 2]);
 
@@ -143,7 +143,7 @@ fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<
             );
             continue;
         };
-        // run from HOME, not wherever mac-doctor was started: npx/yarn would otherwise pick
+        // run from HOME, not wherever macdoctor was started: npx/yarn would otherwise pick
         // up ./node_modules/.bin or ./.yarnrc of an untrusted checkout
         match std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -245,9 +245,11 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    // before anything reads settings, history or snapshots from it
+    let _ = config::migrate_data_dir(safety::ctx());
     let args = parse_args();
     if !cfg!(target_os = "macos") {
-        eprintln!("mac-doctor is for macOS only.");
+        eprintln!("macdoctor is for macOS only.");
         std::process::exit(1);
     }
     raise_fd_limit();

@@ -49,7 +49,7 @@ fi
 if [ -n "$fixes" ]; then
   printf '### Fixes\n\n%s\n' "$fixes"
 fi
-printf 'Install with `brew install wutiphong/tap/mac-doctor`, upgrade with `brew upgrade mac-doctor`, or download an archive below.\n'
+printf 'Install with `brew install wutiphong/tap/macdoctor`, upgrade with `brew upgrade macdoctor`, or download an archive below.\n'
 if [ -n "$prev" ]; then
   printf '\n**Full changelog**: https://github.com/%s/compare/%s...%s\n' "$repo" "$prev" "$tag"
 fi

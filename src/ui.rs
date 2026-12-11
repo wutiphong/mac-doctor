@@ -467,7 +467,7 @@ fn draw_settings(f: &mut Frame, sel: usize, vals: &[f64; 4], area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "   Saved in ~/Library/Application Support/mac-doctor/config.",
+        "   Saved in ~/Library/Application Support/macdoctor/config.",
         Style::new().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -1152,7 +1152,7 @@ fn draw_history(f: &mut Frame, app: &mut App, list_a: Rect, det_a: Rect) {
     if vis.is_empty() {
         f.render_widget(
             Paragraph::new(if app.cv.search.is_empty() {
-                "(nothing moved to the Trash by mac-doctor yet)"
+                "(nothing moved to the Trash by macdoctor yet)"
             } else {
                 "(no match - Esc clears the search)"
             })

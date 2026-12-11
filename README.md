@@ -1,4 +1,4 @@
-# mac-doctor
+# macdoctor
 
 A terminal "system doctor" for macOS, in the spirit of the GUI cleaner/optimizer apps -
 but transparent: every change is shown and confirmed first, cleaning only moves things to
@@ -20,7 +20,7 @@ the Trash (and can be put back), and nothing runs as root unless you approve tha
 
 With [Homebrew](https://brew.sh):
 ```bash
-brew install wutiphong/tap/mac-doctor
+brew install wutiphong/tap/macdoctor
 ```
 
 From source (Rust stable):
@@ -30,20 +30,20 @@ cargo install --git https://github.com/wutiphong/macdoctor
 
 ## Use
 ```bash
-mac-doctor                  # TUI: press ? on any tab for its keys, , for settings
-mac-doctor --quick          # skip the slow large-file and app scans
-mac-doctor --report         # print a report and exit
-mac-doctor --check          # health checks; a notification if something needs attention
-mac-doctor --check-updates  # also check apps' own update feeds (contacts their servers)
+macdoctor                  # TUI: press ? on any tab for its keys, , for settings
+macdoctor --quick          # skip the slow large-file and app scans
+macdoctor --report         # print a report and exit
+macdoctor --check          # health checks; a notification if something needs attention
+macdoctor --check-updates  # also check apps' own update feeds (contacts their servers)
 ```
 Give your terminal **Full Disk Access** (System Settings > Privacy & Security) for complete
 results; without it the Trash, Mail, Messages, Safari and Recent Items can't be read.
 
 Maintenance > Tasks > "Daily check notification" adds a login agent that runs
-`mac-doctor --check` every day at 10:00 (run the task again to remove it).
+`macdoctor --check` every day at 10:00 (run the task again to remove it).
 
 Settings, hidden items, the Trash history and size snapshots live in
-`~/Library/Application Support/mac-doctor/`.
+`~/Library/Application Support/macdoctor/`.
 
 ## Safety
 - Cleaning = move to Trash (Put Back works, and Cleaner > History puts things back). Only

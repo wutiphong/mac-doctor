@@ -1,6 +1,6 @@
 name: CodeQL
 
-# Static analysis of mac-doctor's own code (Rust) and of these workflows:
+# Static analysis of macdoctor's own code (Rust) and of these workflows:
 # injection, path traversal, unsafe use of untrusted input and the like.
 # Findings go to the repository's code scanning alerts, and release.yml
 # refuses to release while one of them is open.

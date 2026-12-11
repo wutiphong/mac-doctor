@@ -180,7 +180,7 @@ pub fn palette(t: Theme) -> &'static Palette {
 // ------------------------------------------------------------------ persistence
 
 fn file(ctx: &Ctx) -> String {
-    ctx.lib("Application Support/mac-doctor/theme")
+    ctx.lib("Application Support/macdoctor/theme")
 }
 
 /// Theme saved by an earlier run, if any.

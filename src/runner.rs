@@ -196,7 +196,7 @@ fn run_one(job: &Job, c: &Cmd) -> Result<Option<String>, String> {
     }
     let mut child = cmd
         .args(&argv[1..])
-        // run from HOME, not wherever mac-doctor was started (see run_in_terminal)
+        // run from HOME, not wherever macdoctor was started (see run_in_terminal)
         .current_dir(&crate::safety::ctx().home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

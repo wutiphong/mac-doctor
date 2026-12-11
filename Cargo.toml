@@ -1,5 +1,5 @@
 [package]
-name = "mac-doctor"
+name = "macdoctor"
 version = "0.1.0-alpha.1"
 edition = "2024"
 description = "Terminal system doctor for macOS: resources, cleanup, processes, startup items, health checks"
