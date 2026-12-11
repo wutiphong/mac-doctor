@@ -744,6 +744,14 @@ pub const KNOWN: &[Known] = &[
     ),
 ];
 
+/// Cleanup commands that need a real terminal (interactive pickers / prompts): run with the
+/// TUI suspended instead of in the in-app output view, where stdin is closed.
+const NEEDS_TTY: &[&str] = &["huggingface-cli delete-cache"];
+
+pub fn needs_tty(cmd: &str) -> bool {
+    NEEDS_TTY.contains(&cmd.trim())
+}
+
 const INSTALLER_EXT: &[&str] = &[".dmg", ".pkg", ".iso", ".xip", ".ipsw"];
 const APP_UNUSED_DAYS: i64 = 180;
 const UNKNOWN: u64 = u64::MAX;

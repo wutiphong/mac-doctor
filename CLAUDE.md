@@ -42,6 +42,12 @@ so a fake HOME never sends files to the real user's Trash.
 - `main.rs` - args (clap), event loop, `run_in_terminal` (suspend TUI for commands/sudo).
 - `app.rs` - all state + key handling. Approved actions go `Modal::Confirm` -> `deferred`
   (executed after a "Working..." frame) -> optional `terminal_request`.
+- `runner.rs` - in-app command runner: non-sudo commands run on a background thread (stdin
+  closed, `setsid` = no controlling tty so nothing can prompt behind the TUI, cwd HOME),
+  stdout/stderr streamed into `Modal::Run` (ANSI stripped, `\r` rewrites the line). Esc cancels
+  (SIGTERM to the session, again = SIGKILL). Used by Cleaner cleanup commands and Maintenance
+  tasks (`RunIn::View`); sudo commands and `cleaner::NEEDS_TTY` (interactive pickers) still go
+  to `run_in_terminal`.
 - `ui.rs` - ratatui drawing only. 5 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance.
 - `theme.rs` - palettes (dark, light, terminal, claude) + shared styles; `t` opens a picker with live preview, saved in
   `~/Library/Application Support/mac-doctor/theme`, `--theme` overrides. No colours in `ui.rs`.

@@ -12,6 +12,7 @@ use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
 use crate::metrics::{self, Metrics, ProcInfo};
+use crate::runner;
 use crate::safety::{self, Ctx};
 use crate::startup::{self, Scope, StartupItem};
 use crate::util::{self, Cmd, hsize_kb};
@@ -227,9 +228,19 @@ pub enum Action {
     Run {
         cmds: Vec<Cmd>,
         then: Then,
-        terminal: bool,
+        how: RunIn,
     },
     RemoveAgent(StartupItem),
+}
+
+/// Where approved commands run. sudo commands always go to the terminal, whatever this says.
+pub enum RunIn {
+    /// in the background; errors are flashed (quick launchctl / `open` calls)
+    Quiet,
+    /// in the app's output view, with this title
+    View(String),
+    /// TUI suspended, real terminal
+    Terminal,
 }
 
 pub enum Modal {
@@ -257,6 +268,18 @@ pub enum Modal {
         rows: Vec<crate::startup::DRow>,
         scroll: usize,
     },
+    /// Commands running in the app (no terminal): live output, Esc cancels / closes.
+    Run(RunView),
+}
+
+pub struct RunView {
+    pub title: String,
+    pub job: Arc<runner::Job>,
+    /// first output line shown; ignored while `follow` (stick to the tail)
+    pub scroll: usize,
+    pub follow: bool,
+    /// done once the job finishes (re-measure what was cleaned...)
+    pub then: Option<Then>,
 }
 
 pub struct App {
@@ -643,6 +666,44 @@ impl App {
                 return;
             }
             Modal::Info { .. } => return,
+            Modal::Run(mut rv) => {
+                let done = rv.job.is_done();
+                let ctrl_c =
+                    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
+                match k.code {
+                    _ if ctrl_c && !done => rv.job.cancel(),
+                    KeyCode::Esc | KeyCode::Char('x') if !done => rv.job.cancel(),
+                    _ if done
+                        && (ctrl_c
+                            || matches!(
+                                k.code,
+                                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
+                            )) =>
+                    {
+                        // runs `then` here only if tick() hasn't yet
+                        if let Some(t) = rv.then.take() {
+                            self.after(t);
+                        }
+                        return;
+                    }
+                    KeyCode::End | KeyCode::Char('G') => rv.follow = true,
+                    code => {
+                        let page = self.page.max(1);
+                        let code = if code == KeyCode::Char(' ') {
+                            KeyCode::PageDown
+                        } else {
+                            code
+                        };
+                        if let Some(n) = nav(code, rv.scroll, page) {
+                            // ui clamps the upper end and turns follow back on at the bottom
+                            rv.scroll = n.max(0) as usize;
+                            rv.follow = false;
+                        }
+                    }
+                }
+                self.modal = Modal::Run(rv);
+                return;
+            }
             Modal::ThemePick { sel, original } => {
                 use crate::theme::{self, ALL};
                 let n = ALL.len();
@@ -1098,14 +1159,18 @@ impl App {
                 if it.needs_sudo() {
                     lines.push("System daemon: runs with sudo in the terminal.".into());
                 }
-                let terminal = it.needs_sudo();
+                let how = if it.needs_sudo() {
+                    RunIn::Terminal
+                } else {
+                    RunIn::Quiet
+                };
                 self.confirm_typed(
                     format!("{} startup item?", verb),
                     lines,
                     Action::Run {
                         cmds,
                         then: Then::RescanStartup,
-                        terminal,
+                        how,
                     },
                     it.label.clone(),
                 );
@@ -1184,7 +1249,11 @@ impl App {
                         let action = Action::Run {
                             cmds,
                             then: Then::Recheck,
-                            terminal,
+                            how: if terminal {
+                                RunIn::Terminal
+                            } else {
+                                RunIn::Quiet
+                            },
                         };
                         if terminal {
                             self.confirm_typed(title, lines, action, c.name);
@@ -1218,22 +1287,30 @@ impl App {
                     ));
                     return;
                 }
+                let sudo = t.needs_sudo();
                 let mut lines = vec![
                     t.desc.to_string(),
                     String::new(),
-                    "Commands (run in the terminal):".into(),
+                    if sudo {
+                        "Commands (run in the terminal):".into()
+                    } else {
+                        "Commands (output shown here):".into()
+                    },
                 ];
                 lines.extend(t.cmds.iter().map(|c| format!("   $ {}", c.display())));
-                if t.needs_sudo() {
+                if sudo {
                     lines.push(String::new());
                     lines.push("sudo will ask for your password.".into());
                 }
-                let sudo = t.needs_sudo();
                 let title = format!("Run: {}?", t.name);
                 let action = Action::Run {
                     cmds: t.cmds,
                     then: Then::Recheck,
-                    terminal: true,
+                    how: if sudo {
+                        RunIn::Terminal
+                    } else {
+                        RunIn::View(t.name.to_string())
+                    },
                 };
                 if sudo {
                     self.confirm_typed(title, lines, action, t.name);
@@ -1296,7 +1373,7 @@ impl App {
                 "  [ ] or Left/Right  switch Health checks / Tasks",
                 "  Enter  apply the suggested fix / run the task (confirm first)",
                 "  r  re-run health checks",
-                "  Tasks run in the terminal so you can see the output; sudo asks for your password.",
+                "  Tasks show their output in the app; sudo tasks run in the terminal so sudo can ask for your password.",
             ],
         };
         lines.extend(tab.iter().map(|s| s.to_string()));
@@ -1345,12 +1422,22 @@ impl App {
                     it.set_selected(false);
                 }
                 if !plan.cmds.is_empty() {
-                    let cmds = plan
+                    let cmds: Vec<Cmd> = plan
                         .cmds
                         .iter()
                         .map(|i| Cmd::sh(&i.label, i.cmd.as_deref().unwrap_or("true"), false))
                         .collect();
-                    self.terminal_request = Some((cmds, Then::Remeasure(plan.cmds.clone())));
+                    let then = Then::Remeasure(plan.cmds.clone());
+                    // interactive tools (pickers, prompts) need the real terminal
+                    if plan
+                        .cmds
+                        .iter()
+                        .any(|i| cleaner::needs_tty(i.cmd.as_deref().unwrap_or("")))
+                    {
+                        self.terminal_request = Some((cmds, then));
+                    } else {
+                        self.run_in_app("Cleanup commands", cmds, then);
+                    }
                 }
                 if let Some(e) = errors.first() {
                     self.flash(format!("Done with {} error(s): {}", errors.len(), e));
@@ -1428,13 +1515,11 @@ impl App {
                     }
                 }
             }
-            Action::Run {
-                cmds,
-                then,
-                terminal,
-            } => {
-                if terminal || cmds.iter().any(|c| c.sudo) {
+            Action::Run { cmds, then, how } => {
+                if matches!(how, RunIn::Terminal) || cmds.iter().any(|c| c.sudo) {
                     self.terminal_request = Some((cmds, then));
+                } else if let RunIn::View(title) = how {
+                    self.run_in_app(&title, cmds, then);
                 } else {
                     let mut errs = Vec::new();
                     for c in &cmds {
@@ -1466,6 +1551,56 @@ impl App {
                 }
                 self.rescan_startup();
             }
+        }
+    }
+
+    /// Run non-sudo commands in the background and show their output in a view.
+    pub fn run_in_app(&mut self, title: &str, cmds: Vec<Cmd>, then: Then) {
+        if cmds.iter().any(|c| c.sudo) {
+            // sudo must prompt in the real terminal
+            self.terminal_request = Some((cmds, then));
+            return;
+        }
+        self.modal = Modal::Run(RunView {
+            title: title.into(),
+            job: runner::spawn(cmds),
+            scroll: 0,
+            follow: true,
+            then: Some(then),
+        });
+    }
+
+    /// Called every loop turn: finishes an in-app run once its commands are done.
+    pub fn tick(&mut self) {
+        let finished = match &mut self.modal {
+            Modal::Run(rv) if rv.then.is_some() && rv.job.is_done() => {
+                let st = rv.job.lock();
+                let msg = if st.cancelled {
+                    "Cancelled.".to_string()
+                } else if st.failed > 0 {
+                    format!(
+                        "{} of {} command(s) failed - see the output.",
+                        st.failed, st.total
+                    )
+                } else {
+                    "Commands finished.".to_string()
+                };
+                drop(st);
+                rv.then.take().map(|t| (t, msg))
+            }
+            _ => None,
+        };
+        if let Some((t, msg)) = finished {
+            self.after(t);
+            self.flash(msg);
+        }
+    }
+
+    /// True while an in-app run is still going (redraw more often, stop it on quit).
+    pub fn running(&self) -> Option<&Arc<runner::Job>> {
+        match &self.modal {
+            Modal::Run(rv) if !rv.job.is_done() => Some(&rv.job),
+            _ => None,
         }
     }
 
