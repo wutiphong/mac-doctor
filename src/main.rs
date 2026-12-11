@@ -10,6 +10,7 @@ mod metrics;
 mod net;
 mod runner;
 mod safety;
+mod security;
 mod startup;
 mod theme;
 mod ui;
@@ -49,6 +50,10 @@ pub struct Args {
     /// Print a one-shot system + health report and exit (no TUI)
     #[arg(long)]
     pub report: bool,
+    /// Run the health checks, print problems and show a notification if any (no TUI;
+    /// what the daily LaunchAgent from Maintenance > Tasks runs)
+    #[arg(long)]
+    pub check: bool,
     /// Seconds between samples of CPU, memory, network and processes (0.5-10)
     #[arg(long, default_value_t = metrics::DEFAULT_INTERVAL, value_parser = parse_interval)]
     pub interval: f64,
@@ -213,6 +218,10 @@ fn main() {
     raise_fd_limit();
     if args.report {
         maint::print_report(safety::ctx());
+        return;
+    }
+    if args.check {
+        maint::check_and_notify(safety::ctx());
         return;
     }
     if !std::io::stdout().is_terminal() {

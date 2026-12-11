@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::metrics::{self, Metrics};
 use crate::safety::Ctx;
+use crate::security;
 use crate::startup;
 use crate::util::{self, Cmd, hbytes};
 
@@ -387,6 +388,67 @@ pub fn run_checks(ctx: &Ctx, m: &Metrics, uid: u32) -> Vec<Check> {
                     Fix::None
                 },
             ));
+            let found = security::suspicious(&items);
+            add(if found.is_empty() {
+                chk(
+                    "Suspicious launch items",
+                    St::Ok,
+                    format!("none of {} (not an antivirus scan)", items.len()),
+                    Fix::None,
+                )
+            } else {
+                chk(
+                    "Suspicious launch items",
+                    St::Warn,
+                    found
+                        .iter()
+                        .take(3)
+                        .map(|f| format!("{}: {}", f.label, f.why))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                        + &if found.len() > 3 {
+                            format!(" (+{} more)", found.len() - 3)
+                        } else {
+                            String::new()
+                        },
+                    Fix::Goto(TAB_STARTUP, "Review them in Startup (Enter: details)"),
+                )
+            });
+        });
+        s.spawn(|| {
+            if let Some((ver, days)) = security::xprotect() {
+                let today = (util::now_secs() / 86400) as i64;
+                let age = days.map(|d| today - d);
+                let when = days
+                    .map(|d| {
+                        let (y, m, dd) = util::civil_from_days(d);
+                        format!(", updated {:04}-{:02}-{:02}", y, m, dd)
+                    })
+                    .unwrap_or_default();
+                let old = age.is_some_and(|a| a > security::XPROTECT_MAX_DAYS);
+                add(chk(
+                    "XProtect definitions",
+                    if old { St::Warn } else { St::Ok },
+                    if old {
+                        format!(
+                            "version {}{} - {} days old: turn on Security Responses",
+                            ver,
+                            when,
+                            age.unwrap_or(0)
+                        )
+                    } else {
+                        format!("version {}{}", ver, when)
+                    },
+                    if old {
+                        open_settings(
+                            "Open Software Update settings",
+                            "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
+                        )
+                    } else {
+                        Fix::None
+                    },
+                ));
+            }
         });
         s.spawn(|| {
             let mut panics = 0;
@@ -521,9 +583,93 @@ fn wifi_device() -> String {
 
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
+/// Maintenance task handled by the app (writes / removes a LaunchAgent), not by commands.
+pub const SCHEDULE_TASK: &str = "Daily check notification";
+pub const CHECK_LABEL: &str = "local.mac-doctor.check";
+pub const CHECK_HOUR: i64 = 10;
+
+pub fn check_plist_path(ctx: &Ctx) -> String {
+    ctx.lib(&format!("LaunchAgents/{}.plist", CHECK_LABEL))
+}
+
+/// launchd job: `<exe> --check` every day at CHECK_HOUR:00 (run on wake if the Mac slept).
+pub fn check_plist(exe: &str) -> plist::Value {
+    let mut cal = plist::Dictionary::new();
+    cal.insert("Hour".into(), CHECK_HOUR.into());
+    cal.insert("Minute".into(), 0.into());
+    let mut d = plist::Dictionary::new();
+    d.insert("Label".into(), CHECK_LABEL.into());
+    d.insert(
+        "ProgramArguments".into(),
+        plist::Value::Array(vec![exe.into(), "--check".into()]),
+    );
+    d.insert(
+        "StartCalendarInterval".into(),
+        plist::Value::Dictionary(cal),
+    );
+    d.insert("ProcessType".into(), "Background".into());
+    d.insert("LowPriorityIO".into(), true.into());
+    plist::Value::Dictionary(d)
+}
+
+/// Recent Items lists (Apple menu, Finder, per-app Open Recent). TCC-protected: only
+/// readable with Full Disk Access.
+fn recent_lists(ctx: &Ctx) -> Vec<String> {
+    let base = ctx.lib("Application Support/com.apple.sharedfilelist");
+    [
+        "com.apple.LSSharedFileList.RecentDocuments.sfl3",
+        "com.apple.LSSharedFileList.RecentApplications.sfl3",
+        "com.apple.LSSharedFileList.RecentServers.sfl3",
+        "com.apple.LSSharedFileList.RecentHosts.sfl3",
+        "com.apple.LSSharedFileList.ApplicationRecentDocuments",
+    ]
+    .iter()
+    .map(|n| format!("{}/{}", base, n))
+    .filter(|p| crate::safety::lexists(p))
+    .collect()
+}
+
+fn privacy_task(ctx: &Ctx) -> Task {
+    let ql = Cmd::new(
+        "Clear the Quick Look thumbnail cache",
+        &["qlmanage", "-r", "cache"],
+        false,
+    );
+    let lists = recent_lists(ctx);
+    if lists.is_empty() {
+        return Task {
+            name: "Clear Quick Look thumbnails (privacy)",
+            desc: "Previews of files you opened. Recent Items need Full Disk Access - or Apple menu > Recent Items > Clear Menu.",
+            cmds: vec![ql],
+        };
+    }
+    let mut argv = vec!["/usr/bin/trash"];
+    argv.extend(lists.iter().map(|s| s.as_str()));
+    Task {
+        name: "Clear recent items and thumbnails (privacy)",
+        desc: "Recent documents/apps/servers lists (to the Trash) and Quick Look previews of files you opened.",
+        cmds: vec![
+            Cmd::new("Move the Recent Items lists to the Trash", &argv, false),
+            Cmd::new(
+                "Reload them (sharedfilelistd restarts by itself)",
+                &["killall", "sharedfilelistd"],
+                false,
+            ),
+            ql,
+        ],
+    }
+}
+
 pub fn tasks() -> Vec<Task> {
     let wifi = wifi_device();
+    let ctx = crate::safety::ctx();
     vec![
+        Task {
+            name: SCHEDULE_TASK,
+            desc: "Check health every day at 10:00 and notify when something needs attention.",
+            cmds: vec![],
+        },
+        privacy_task(ctx),
         Task {
             name: "Flush DNS cache",
             desc: "Fixes sites that don't resolve after a DNS or VPN change.",
@@ -703,12 +849,71 @@ impl Checks {
 }
 
 /// Non-interactive report (`--report`).
-pub fn print_report(ctx: &Ctx) {
+fn sample() -> Metrics {
     let mut s = metrics::Sampler::new();
     s.sample();
     std::thread::sleep(std::time::Duration::from_millis(600));
     s.sample();
-    let m = &s.m;
+    s.m
+}
+
+/// Show a macOS notification. The text goes in as an argument, never into the script.
+pub fn notify(title: &str, msg: &str) {
+    let _ = util::output_all(&[
+        "/usr/bin/osascript".into(),
+        "-e".into(),
+        "on run argv".into(),
+        "-e".into(),
+        "display notification (item 2 of argv) with title (item 1 of argv)".into(),
+        "-e".into(),
+        "end run".into(),
+        title.into(),
+        msg.into(),
+    ]);
+}
+
+/// The notification text for these checks, None when nothing is WARN or FAIL.
+pub fn problems_summary(checks: &[Check]) -> Option<String> {
+    let bad: Vec<&Check> = checks
+        .iter()
+        .filter(|c| matches!(c.status, St::Fail | St::Warn))
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    let first = bad
+        .iter()
+        .take(2)
+        .map(|c| format!("{}: {}", c.name, c.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let s = format!("{} need attention - {}", bad.len(), first);
+    Some(if s.chars().count() > 200 {
+        s.chars().take(197).collect::<String>() + "..."
+    } else {
+        s
+    })
+}
+
+/// `--check`: run the health checks, print WARN/FAIL ones, notify if there are any.
+pub fn check_and_notify(ctx: &Ctx) {
+    let m = sample();
+    let uid = unsafe { libc::getuid() };
+    let checks = run_checks(ctx, &m, uid);
+    for c in checks
+        .iter()
+        .filter(|c| matches!(c.status, St::Fail | St::Warn))
+    {
+        println!("[{}] {}: {}", c.status.as_str(), c.name, c.detail);
+    }
+    match problems_summary(&checks) {
+        Some(msg) => notify("Mac Doctor", &msg),
+        None => println!("All checks OK."),
+    }
+}
+
+pub fn print_report(ctx: &Ctx) {
+    let m = &sample();
     let i = &m.info;
     println!(
         "== {} | {} | {} | {} cores | {} RAM",
@@ -766,5 +971,63 @@ pub fn print_report(ctx: &Ctx) {
     let uid = unsafe { libc::getuid() };
     for c in run_checks(ctx, m, uid) {
         println!("  [{:<4}] {:<28} {}", c.status.as_str(), c.name, c.detail);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_agent_and_summary() {
+        let v = check_plist("/opt/md/mac-doctor");
+        let d = v.as_dictionary().unwrap();
+        assert_eq!(d["Label"].as_string(), Some(CHECK_LABEL));
+        let args: Vec<&str> = d["ProgramArguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_string())
+            .collect();
+        assert_eq!(args, ["/opt/md/mac-doctor", "--check"]);
+        let cal = d["StartCalendarInterval"].as_dictionary().unwrap();
+        assert_eq!(cal["Hour"].as_signed_integer(), Some(CHECK_HOUR));
+        let ok = vec![
+            chk("A", St::Ok, "fine", Fix::None),
+            chk("B", St::Info, "x", Fix::None),
+        ];
+        assert_eq!(problems_summary(&ok), None);
+        let bad = vec![
+            chk("Disk", St::Fail, "5% free", Fix::None),
+            chk("A", St::Ok, "fine", Fix::None),
+            chk("XProtect", St::Warn, "old", Fix::None),
+        ];
+        assert_eq!(
+            problems_summary(&bad).unwrap(),
+            "2 need attention - Disk: 5% free; XProtect: old"
+        );
+    }
+
+    #[test]
+    fn privacy_task_without_lists_only_clears_thumbnails() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(d.path().to_str().unwrap());
+        let t = privacy_task(&ctx);
+        assert_eq!(t.cmds.len(), 1);
+        assert_eq!(t.cmds[0].argv, ["qlmanage", "-r", "cache"]);
+        // with the lists present (readable), they go to the Trash, never rm
+        let base = d
+            .path()
+            .join("Library/Application Support/com.apple.sharedfilelist");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("com.apple.LSSharedFileList.RecentDocuments.sfl3"),
+            "x",
+        )
+        .unwrap();
+        let t = privacy_task(&ctx);
+        assert_eq!(t.cmds[0].argv[0], "/usr/bin/trash");
+        assert!(t.cmds[0].argv[1].ends_with("RecentDocuments.sfl3"));
+        assert_eq!(t.cmds.len(), 3);
     }
 }

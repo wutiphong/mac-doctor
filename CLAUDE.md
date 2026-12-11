@@ -10,6 +10,7 @@ cargo build --release
 ./target/release/mac-doctor --quick         # skip large-file + app scans
 ./target/release/mac-doctor --report        # one-shot text report, no TUI (read-only)
 ./target/release/mac-doctor --check-updates # also check Sparkle app feeds online (Maintenance > Updates)
+./target/release/mac-doctor --check         # health checks, print WARN/FAIL, macOS notification if any
 cargo test                                  # unit + safety regression tests (fake HOME in tempdirs)
 cargo clippy --release                      # keep at 0 warnings
 ```
@@ -103,13 +104,21 @@ so a fake HOME never sends files to the real user's Trash.
   else REVIEW (game/app data keeps identical files on purpose); `K` keeps another;
   `ask_clean` re-checks the kept copy exists with the same size.
 - Browse `v`: squarified treemap (`ui::squarify`, cells counted 2 units tall).
+- `security.rs` - health checks "XProtect definitions" (`xprotect version`, WARN > 60 days) and
+  "Suspicious launch items" (adware name list, program in /tmp or /Users/Shared or a hidden
+  folder, unsigned per `codesign -v`). Points to Startup; never removes anything itself.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
+  `--check` (`check_and_notify`, osascript notification with the text as argv). Task
+  "Daily check notification" is handled by the app: writes/loads or unloads/trashes
+  `~/Library/LaunchAgents/local.mac-doctor.check.plist` (`<exe> --check` at 10:00). Privacy task:
+  Recent Items lists to the Trash via /usr/bin/trash (only listed with Full Disk Access) + QL cache;
   `--report` printer.
 
 ## Status
 - Built and smoke-tested on macOS 27.2 / Apple M4 (tmux-driven, fake HOME): dashboard,
   cleaner `a` -> `d` -> `y` regression, startup refusal of managed agents, kill refusal.
-- Not yet exercised for real: uninstalling a real app (root-owned apps in /Applications may need
+- Not yet exercised for real: the daily-check LaunchAgent (load + notification at 10:00), the
+  privacy task with Full Disk Access, uninstalling a real app (root-owned apps in /Applications may need
   Finder's admin prompt), sudo tasks, launchctl enable/disable, Finder trash path with
   Put Back, Empty Trash, Apps-tab trashing. Try these by hand first.
 

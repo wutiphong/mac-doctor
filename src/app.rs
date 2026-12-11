@@ -287,6 +287,10 @@ pub enum Action {
     Orphans,
     /// confirmed opt-in: fetch these apps' Sparkle feeds
     CheckSparkle(Vec<(String, String, String, String)>),
+    /// write the daily-check LaunchAgent for this executable and load it
+    ScheduleCheck(String),
+    /// unload the daily-check LaunchAgent and move its plist to the Trash
+    UnscheduleCheck,
 }
 
 /// Where approved commands run. sudo commands always go to the terminal, whatever this says.
@@ -1643,6 +1647,59 @@ impl App {
         }
     }
 
+    fn ask_schedule(&mut self) {
+        let plist = maint::check_plist_path(self.ctx);
+        let target = format!("gui/{}/{}", self.uid, maint::CHECK_LABEL);
+        if safety::lexists(&plist) {
+            self.confirm(
+                "Turn off the daily check?",
+                vec![
+                    "Stop the daily health check notification:".into(),
+                    format!("   $ launchctl bootout {}", target),
+                    format!("   move {} to the Trash", self.ctx.tilde(&plist)),
+                ],
+                Action::UnscheduleCheck,
+            );
+            return;
+        }
+        let exe = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if exe.is_empty() {
+            self.flash("Can't tell where this program is.");
+            return;
+        }
+        let mut lines = vec![
+            format!(
+                "Every day at {}:00, run the health checks and show a notification",
+                maint::CHECK_HOUR
+            ),
+            "when something is WARN or FAIL (a missed run happens on wake).".into(),
+            String::new(),
+            format!("Creates {}", self.ctx.tilde(&plist)),
+            format!("   runs: {} --check", exe),
+            format!(
+                "   $ launchctl bootstrap gui/{} {}",
+                self.uid,
+                self.ctx.tilde(&plist)
+            ),
+            String::new(),
+            "Undo: run this task again (or remove it in Startup).".into(),
+        ];
+        if exe.contains("/target/") || exe.contains("/.claude/worktrees/") {
+            lines.push(
+                "! This is a build output: if it is rebuilt elsewhere or deleted, the check stops."
+                    .into(),
+            );
+        }
+        self.confirm(
+            "Turn on the daily check?",
+            lines,
+            Action::ScheduleCheck(exe),
+        );
+    }
+
     /// brew / mas again (local), and the Sparkle feeds again if they were checked before.
     fn check_updates(&mut self) {
         updates::check_local(self.mv.upd.clone(), self.mv.upd_busy.clone());
@@ -1833,6 +1890,10 @@ impl App {
                 let Some(t) = cur_idx.map(|i| self.mv.tasks[i].clone()) else {
                     return;
                 };
+                if t.name == maint::SCHEDULE_TASK {
+                    self.ask_schedule();
+                    return;
+                }
                 if !t.available() {
                     let missing: Vec<_> = t
                         .cmds
@@ -2133,6 +2194,57 @@ impl App {
                         n
                     )
                 });
+            }
+            Action::ScheduleCheck(exe) => {
+                let plist = maint::check_plist_path(self.ctx);
+                if let Some(dir) = std::path::Path::new(&plist).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = maint::check_plist(&exe).to_file_xml(&plist) {
+                    self.flash(format!("Could not write {}: {}", self.ctx.tilde(&plist), e));
+                    return;
+                }
+                let (ok, out) = util::output_all(&[
+                    "launchctl".into(),
+                    "bootstrap".into(),
+                    format!("gui/{}", self.uid),
+                    plist.clone(),
+                ]);
+                self.flash(if ok {
+                    format!(
+                        "Daily check on: every day at {}:00 (Startup tab shows {}).",
+                        maint::CHECK_HOUR,
+                        maint::CHECK_LABEL
+                    )
+                } else {
+                    format!(
+                        "Wrote the agent; it loads at next login ({})",
+                        util::oneline(out.trim())
+                    )
+                });
+                if self.sv.started {
+                    self.rescan_startup();
+                }
+            }
+            Action::UnscheduleCheck => {
+                let plist = maint::check_plist_path(self.ctx);
+                let _ = util::output_all(&[
+                    "launchctl".into(),
+                    "bootout".into(),
+                    format!("gui/{}/{}", self.uid, maint::CHECK_LABEL),
+                ]);
+                let errs = safety::move_to_trash(
+                    self.ctx,
+                    std::slice::from_ref(&plist),
+                    safety::trash_mode(),
+                );
+                self.flash(match errs.first() {
+                    None => "Daily check off (its plist is in the Trash).".to_string(),
+                    Some(e) => format!("Could not remove it: {}", e),
+                });
+                if self.sv.started {
+                    self.rescan_startup();
+                }
             }
             Action::CheckSparkle(apps) => {
                 let n = apps.len();
