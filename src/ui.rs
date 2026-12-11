@@ -123,7 +123,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         T_CLEAN => draw_clean(f, app, body),
         T_PROC => draw_proc(f, app, &m, body),
         T_START => draw_start(f, app, body),
-        _ => draw_maint(f, app, body),
+        T_NET => draw_net(f, app, &m, body),
+        T_MAINT => draw_maint(f, app, body),
+        _ => {}
     }
 
     // footer
@@ -147,7 +149,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         )
     } else {
         let hint = match app.tab {
-            T_DASH => " 1-5 tabs  r recheck  t theme  T empty Trash  ? help  q quit",
+            T_DASH => " 1-6 tabs  r recheck  t theme  T empty Trash  ? help  q quit",
+            T_NET => " r re-check  n speed test  x quit process  K force kill  o reveal  ? help",
             T_CLEAN if app.cv.sub == BROWSE => {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
             }
@@ -1208,6 +1211,237 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
 }
 
 // ------------------------------------------------------------------ startup
+
+fn kv_line(k: &str, v: impl Into<String>, vs: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!(" {:<10}", k), Style::new().fg(theme::p().muted)),
+        Span::styled(v.into(), vs),
+    ])
+}
+
+fn draw_net(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
+    let [top, ports_a] = Layout::vertical([Constraint::Length(10), Constraint::Min(5)]).areas(area);
+    let [conn_a, checks_a] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
+    let st = app.nv.state.lock().unwrap().clone();
+    let busy = app.nv.busy.load(std::sync::atomic::Ordering::Relaxed);
+    let p = theme::p();
+    let normal = Style::new().fg(p.text);
+    let dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+
+    // connection
+    let mut c = vec![
+        kv_line(
+            "Interface",
+            if st.port_name.is_empty() {
+                dash(&st.iface)
+            } else {
+                format!("{} ({})", st.iface, st.port_name)
+            },
+            normal,
+        ),
+        kv_line("IP", dash(&st.ip), normal),
+        kv_line("Gateway", dash(&st.gateway), normal),
+        kv_line(
+            "DNS",
+            if st.dns.is_empty() {
+                "-".into()
+            } else {
+                st.dns.join(", ")
+            },
+            normal,
+        ),
+        kv_line(
+            "Traffic",
+            format!("down {}/s   up {}/s", hbytes(m.rx_rate), hbytes(m.tx_rate)),
+            normal,
+        ),
+    ];
+    match (&st.wifi, st.wifi_done) {
+        (Some(w), _) => {
+            let (q, qs) = match w.snr() {
+                Some(snr) if snr >= 25 => ("good", Style::new().fg(p.ok)),
+                Some(snr) if snr >= 15 => ("fair", Style::new().fg(p.warn)),
+                Some(_) => ("poor", Style::new().fg(p.err)),
+                None => ("?", normal),
+            };
+            c.push(Line::from(vec![
+                Span::styled(format!(" {:<10}", "Wi-Fi"), Style::new().fg(p.muted)),
+                Span::styled(
+                    match (w.signal, w.noise) {
+                        (Some(s), Some(n)) => format!("{} dBm / noise {} dBm  ", s, n),
+                        _ => format!("{}  ", w.status),
+                    },
+                    normal,
+                ),
+                Span::styled(q, qs.bold()),
+            ]));
+            c.push(kv_line(
+                "",
+                format!(
+                    "ch {}  {}  {} Mbps  {}",
+                    dash(&w.channel),
+                    dash(&w.phy),
+                    dash(&w.rate),
+                    dash(&w.security)
+                ),
+                Style::new().fg(p.muted),
+            ));
+        }
+        (None, false) => c.push(kv_line("Wi-Fi", "reading...", Style::new().fg(p.muted))),
+        (None, true) => c.push(kv_line("Wi-Fi", "-", normal)),
+    }
+    f.render_widget(
+        Paragraph::new(c).block(panel().title(" Connection ")),
+        conn_a,
+    );
+
+    // checks
+    let mut k = Vec::new();
+    for pg in &st.pings {
+        let (txt, sty) = if !pg.done {
+            ("...".to_string(), Style::new().fg(p.muted))
+        } else if let Some(e) = &pg.err {
+            (e.clone(), Style::new().fg(p.err))
+        } else {
+            let loss = pg.loss_pct().unwrap_or(100.0);
+            let sty = if loss >= 50.0 {
+                Style::new().fg(p.err)
+            } else if loss > 0.0 || pg.avg_ms.is_some_and(|a| a > 100.0) {
+                Style::new().fg(p.warn)
+            } else {
+                Style::new().fg(p.ok)
+            };
+            (
+                format!(
+                    "{}   loss {:.0}%",
+                    pg.avg_ms
+                        .map(|a| format!("{:.1} ms", a))
+                        .unwrap_or("no reply".into()),
+                    loss
+                ),
+                sty,
+            )
+        };
+        k.push(Line::from(vec![
+            Span::styled(
+                format!(" {:<14}", format!("ping {}", pg.label)),
+                Style::new().fg(p.muted),
+            ),
+            Span::styled(format!("{:<16}", pg.host), normal),
+            Span::styled(txt, sty),
+        ]));
+    }
+    if !st.dns_done && !st.pings.is_empty() {
+        k.push(kv_line("DNS lookup", "...", Style::new().fg(p.muted)));
+    }
+    for d in &st.dns_tests {
+        let (txt, sty) = match (d.ms, &d.err) {
+            (Some(ms), _) => (
+                format!("{:.0} ms", ms),
+                Style::new().fg(if ms > 500.0 { p.warn } else { p.ok }),
+            ),
+            (None, Some(e)) => (e.clone(), Style::new().fg(p.err)),
+            _ => ("?".into(), normal),
+        };
+        k.push(Line::from(vec![
+            Span::styled(format!(" {:<14}", "DNS lookup"), Style::new().fg(p.muted)),
+            Span::styled(format!("{:<16}", d.name), normal),
+            Span::styled(txt, sty),
+        ]));
+    }
+    // the router does not answer but the internet does: say why that may be
+    let gw_silent = st
+        .pings
+        .iter()
+        .any(|g| g.label == "gateway" && g.done && g.recv == 0);
+    let net_ok = st.pings.iter().any(|g| g.label == "internet" && g.recv > 0);
+    if gw_silent && net_ok {
+        k.push(Line::from(Span::styled(
+            " Router doesn't answer ping (some block it), or this terminal lacks",
+            Style::new().fg(p.muted),
+        )));
+        k.push(Line::from(Span::styled(
+            " Local Network access: Settings > Privacy & Security > Local Network.",
+            Style::new().fg(p.muted),
+        )));
+    } else {
+        k.push(Line::from(""));
+    }
+    k.push(Line::from(Span::styled(
+        if busy {
+            " checking...".to_string()
+        } else {
+            match st.updated {
+                Some(t) => format!(
+                    " checked {}s ago - r re-check, n speed test",
+                    t.elapsed().as_secs()
+                ),
+                None => " r check, n speed test".into(),
+            }
+        },
+        Style::new().fg(if busy { p.accent } else { p.muted }),
+    )));
+    f.render_widget(Paragraph::new(k).block(panel().title(" Checks ")), checks_a);
+
+    // listening ports
+    let keys: Vec<String> = st
+        .ports
+        .iter()
+        .map(|l| format!("{}:{}", l.pid, l.port))
+        .collect();
+    app.nv.pos.sync(&keys);
+    app.page = ports_a.height.saturating_sub(3) as usize;
+    let public = st.ports.iter().filter(|l| l.public()).count();
+    let rows: Vec<Row> = st
+        .ports
+        .iter()
+        .map(|l| {
+            let (scope, ss) = if l.public() {
+                ("PUBLIC", Style::new().fg(p.warn).bold())
+            } else {
+                ("local", Style::new().fg(p.muted))
+            };
+            Row::new(vec![
+                Line::from(format!("{:>5}", l.port)),
+                Line::from(Span::styled(scope, ss)),
+                Line::from(l.cmd.clone()),
+                Line::from(l.pid.to_string()),
+                Line::from(Span::styled(l.addrs.join("  "), Style::new().fg(p.muted))),
+            ])
+        })
+        .collect();
+    let title = if st.ports_done || !busy {
+        format!(
+            " Listening TCP ports: {}  ({} open to the network) ",
+            st.ports.len(),
+            public
+        )
+    } else {
+        " Listening TCP ports: reading... ".to_string()
+    };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Percentage(30),
+            Constraint::Length(8),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(Row::new(vec![" PORT", "SCOPE", "PROCESS", "PID", "ADDRESSES"]).style(theme::header()))
+    .block(panel().title(title))
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
+    f.render_stateful_widget(table, ports_a, &mut app.nv.pos.state);
+}
 
 /// `Launch agents  Login items  Extensions` tabs, then the view's own summary.
 fn start_bar(app: &App, mut tail: Vec<Span<'static>>) -> Line<'static> {

@@ -14,23 +14,27 @@ use crate::ext::{self, ExtItem};
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
 use crate::metrics::{self, Metrics, ProcInfo};
+use crate::net;
 use crate::runner;
 use crate::safety::{self, Ctx};
 use crate::startup::{self, Scope, StartupItem};
 use crate::uninstall;
 use crate::util::{self, Cmd, hsize_kb};
 
-pub const TABS: [&str; 5] = [
+pub const TABS: [&str; 6] = [
     "Dashboard",
     "Cleaner",
     "Processes",
     "Startup",
     "Maintenance",
+    "Network",
 ];
 pub const T_DASH: usize = 0;
 pub const T_CLEAN: usize = 1;
 pub const T_PROC: usize = 2;
 pub const T_START: usize = 3;
+pub const T_MAINT: usize = 4;
+pub const T_NET: usize = 5;
 
 pub const SUBS: [&str; 6] = [
     "Candidates",
@@ -188,6 +192,12 @@ pub enum ProcSort {
     Name,
 }
 
+pub struct NetView {
+    pub state: Arc<Mutex<net::NetState>>,
+    pub busy: Arc<AtomicBool>,
+    pub pos: Pos,
+}
+
 pub struct ProcView {
     pub sort: ProcSort,
     pub filter: String,
@@ -316,6 +326,7 @@ pub struct App {
     pub pv: ProcView,
     pub sv: StartupView,
     pub mv: MaintView,
+    pub nv: NetView,
     pub checks: Checks,
     pub modal: Modal,
     pub flash: Option<(String, Instant)>,
@@ -376,6 +387,11 @@ impl App {
                 pos_l: Pos::default(),
                 pos_x: Pos::default(),
                 show_apple: false,
+            },
+            nv: NetView {
+                state: Default::default(),
+                busy: Default::default(),
+                pos: Pos::default(),
             },
             mv: MaintView {
                 sub: 0,
@@ -447,6 +463,19 @@ impl App {
         match t {
             T_CLEAN => self.scanner.start(self.ctx),
             T_START if !self.sv.started => self.rescan_startup(),
+            T_NET => {
+                // re-check when the last look is a minute old
+                let stale = self
+                    .nv
+                    .state
+                    .lock()
+                    .unwrap()
+                    .updated
+                    .is_none_or(|t| t.elapsed().as_secs() > 60);
+                if stale {
+                    net::refresh(self.nv.state.clone(), self.nv.busy.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -824,7 +853,7 @@ impl App {
         }
         match k.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
-            KeyCode::Char(c @ '1'..='5') => self.set_tab(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='6') => self.set_tab(c as usize - '1' as usize),
             KeyCode::Tab => self.set_tab((self.tab + 1) % TABS.len()),
             KeyCode::BackTab => self.set_tab((self.tab + TABS.len() - 1) % TABS.len()),
             KeyCode::Char('?') => self.help(),
@@ -835,7 +864,9 @@ impl App {
                 T_CLEAN => self.key_clean(k),
                 T_PROC => self.key_proc(k),
                 T_START => self.key_start(k),
-                _ => self.key_maint(k),
+                T_NET => self.key_net(k),
+                T_MAINT => self.key_maint(k),
+                _ => {}
             },
         }
     }
@@ -1129,53 +1160,123 @@ impl App {
             }
             KeyCode::Char('x') | KeyCode::Char('K') => {
                 let Some(p) = cur else { return };
-                let force = k.code == KeyCode::Char('K');
-                if let Some(why) = self.kill_refusal(&p) {
-                    self.flash(why);
+                self.ask_kill(p, k.code == KeyCode::Char('K'));
+            }
+            _ => {}
+        }
+    }
+
+    /// Quit (SIGTERM) or force-kill (SIGKILL) a process, after the refusal checks and a
+    /// confirm. Used by Processes and by Network's listening ports.
+    fn ask_kill(&mut self, p: ProcInfo, force: bool) {
+        if let Some(why) = self.kill_refusal(&p) {
+            self.flash(why);
+            return;
+        }
+        let sudo = p.uid != self.uid;
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        let mut lines = vec![
+            format!(
+                "{} {} (pid {}, user {})",
+                if force { "Force kill" } else { "Quit" },
+                p.name,
+                p.pid,
+                p.user
+            ),
+            format!("Command: {}", p.cmd.chars().take(90).collect::<String>()),
+        ];
+        if p.mem > 0 {
+            lines.push(format!(
+                "CPU {:.1}%   Memory {}",
+                p.cpu,
+                util::hbytes(p.mem)
+            ));
+        }
+        lines.push(String::new());
+        if force {
+            lines.push("SIGKILL: unsaved work in this process is lost.".into());
+        } else {
+            lines.push("SIGTERM: asks the process to quit cleanly.".into());
+        }
+        if sudo {
+            lines.push(format!(
+                "Owned by {} - runs `sudo kill` in the terminal.",
+                p.user
+            ));
+        }
+        let title = format!(
+            "{} process {}?",
+            if force { "Force kill" } else { "Quit" },
+            p.pid
+        );
+        let action = Action::Kill {
+            pid: p.pid,
+            name: p.name.clone(),
+            sig,
+            sudo,
+            ident: util::proc_ident(p.pid),
+        };
+        if force || sudo {
+            self.confirm_typed(title, lines, action, p.name.clone());
+        } else {
+            self.confirm(title, lines, action);
+        }
+    }
+
+    fn key_net(&mut self, k: KeyEvent) {
+        let ports = self.nv.state.lock().unwrap().ports.clone();
+        let keys: Vec<String> = ports
+            .iter()
+            .map(|l| format!("{}:{}", l.pid, l.port))
+            .collect();
+        let cur_idx = self.nv.pos.sync_for_key(&keys);
+        let cur = cur_idx.map(|i| ports[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.nv.pos.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('r') => {
+                net::refresh(self.nv.state.clone(), self.nv.busy.clone());
+                self.flash("Checking the network...");
+            }
+            KeyCode::Char('n') => self.run_in_app(
+                "Network quality (networkQuality)",
+                vec![Cmd::new(
+                    "Measure speed and responsiveness (~20 s, uses data)",
+                    &["/usr/bin/networkQuality"],
+                    false,
+                )],
+                Then::Nothing,
+            ),
+            KeyCode::Char('o') | KeyCode::Char('x') | KeyCode::Char('K') => {
+                let Some(l) = cur else { return };
+                let exe = util::output(&["/bin/ps", "-o", "comm=", "-p", &l.pid.to_string()])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if exe.is_empty() {
+                    self.flash(format!("{} (pid {}) is gone - press r.", l.cmd, l.pid));
                     return;
                 }
-                let sudo = p.uid != self.uid;
-                let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-                let mut lines = vec![
-                    format!(
-                        "{} {} (pid {}, user {})",
-                        if force { "Force kill" } else { "Quit" },
-                        p.name,
-                        p.pid,
-                        p.user
-                    ),
-                    format!("Command: {}", p.cmd.chars().take(90).collect::<String>()),
-                    format!("CPU {:.1}%   Memory {}", p.cpu, util::hbytes(p.mem)),
-                    String::new(),
-                ];
-                if force {
-                    lines.push("SIGKILL: unsaved work in this process is lost.".into());
-                } else {
-                    lines.push("SIGTERM: asks the process to quit cleanly.".into());
+                if k.code == KeyCode::Char('o') {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&exe)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    return;
                 }
-                if sudo {
-                    lines.push(format!(
-                        "Owned by {} - runs `sudo kill` in the terminal.",
-                        p.user
-                    ));
-                }
-                let title = format!(
-                    "{} process {}?",
-                    if force { "Force kill" } else { "Quit" },
-                    p.pid
-                );
-                let action = Action::Kill {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                    sig,
-                    sudo,
-                    ident: util::proc_ident(p.pid),
+                let p = ProcInfo {
+                    pid: l.pid,
+                    uid: l.uid,
+                    user: l.user.clone(),
+                    name: l.cmd.clone(),
+                    cmd: exe.clone(),
+                    exe,
+                    ..Default::default()
                 };
-                if force || sudo {
-                    self.confirm_typed(title, lines, action, p.name.clone());
-                } else {
-                    self.confirm(title, lines, action);
-                }
+                self.ask_kill(p, k.code == KeyCode::Char('K'));
             }
             _ => {}
         }
@@ -1610,6 +1711,14 @@ impl App {
                 "    Enter  details   Space  turn off/on (pluginkit -e ignore|use)   a  show macOS's own   o  reveal",
                 "  ORPHAN = the program it starts no longer exists (app was deleted).",
                 "  Company-managed security agents can't be changed here.",
+            ],
+            T_NET => &[
+                "Network:",
+                "  Connection, Wi-Fi and checks (ping gateway + 1.1.1.1, DNS lookups) refresh on r",
+                "  Listening ports: TCP ports your processes accept connections on.",
+                "    PUBLIC = bound to all interfaces (reachable from the network, firewall permitting)",
+                "  Up/Down  move   x  quit process   K  force kill   o  reveal program",
+                "  n  network quality test (networkQuality, ~20 s, shown in the app)",
             ],
             _ => &[
                 "Maintenance:",

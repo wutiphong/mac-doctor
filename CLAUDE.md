@@ -48,7 +48,7 @@ so a fake HOME never sends files to the real user's Trash.
   (SIGTERM to the session, again = SIGKILL). Used by Cleaner cleanup commands and Maintenance
   tasks (`RunIn::View`); sudo commands and `cleaner::NEEDS_TTY` (interactive pickers) still go
   to `run_in_terminal`.
-- `ui.rs` - ratatui drawing only. 5 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance.
+- `ui.rs` - ratatui drawing only. 6 tabs: Dashboard, Cleaner, Processes, Startup, Maintenance, Network.
 - `theme.rs` - palettes (dark, light, terminal, claude) + shared styles; `t` opens a picker with live preview, saved in
   `~/Library/Application Support/mac-doctor/theme`, `--theme` overrides. No colours in `ui.rs`.
 - `safety.rs` - `Ctx` (HOME-derived paths), `can_trash()` (PROTECTED + PROTECTED_TREES,
@@ -84,6 +84,11 @@ so a fake HOME never sends files to the real user's Trash.
 - `ext.rs` - Startup > Extensions: `pluginkit -mAvvv` (macOS's own hidden unless `a`) and
   `systemextensionsctl list` (read-only). Space = `pluginkit -e ignore|use -i <id>` after confirm;
   Apple, managed and system extensions refused.
+- `net.rs` - Network tab (read-only): route/ipconfig/scutil/networksetup, ping gateway + 1.1.1.1,
+  DNS lookup timing, `lsof -FpcLun` listening TCP ports (PUBLIC = bound to all interfaces; `x`/`K`
+  go through `App::ask_kill`), Wi-Fi from `system_profiler SPAirPortDataType -xml` *after* the
+  pings (it makes the card scan, which stalls traffic). `n` runs `networkQuality` in the run view.
+  A terminal without Local Network permission can't ping the router (tmux tests hit this).
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 
@@ -95,7 +100,6 @@ so a fake HOME never sends files to the real user's Trash.
   Put Back, Empty Trash, Apps-tab trashing. Try these by hand first.
 
 ## Ideas
-- Network tab (Wi-Fi signal/latency/DNS test, listening ports via `lsof -i`).
 - Login items (Background Task Management) - needs `sfltool dumpbtm` (sudo).
 - App uninstaller: find leftovers (Containers, Application Support, Preferences) by bundle id.
 - Persist settings (thresholds, hidden items) in `~/Library/Application Support/mac-doctor`.

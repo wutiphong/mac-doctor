@@ -6,6 +6,7 @@ mod ext;
 mod maint;
 mod managed;
 mod metrics;
+mod net;
 mod runner;
 mod safety;
 mod startup;
