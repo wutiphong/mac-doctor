@@ -53,9 +53,13 @@ fn core(name: &str) -> &str {
 }
 
 /// `id` itself, or an id nested under it (`com.foo.app.helper` under `com.foo.app`).
+/// Bundle ids are case-insensitive (`net.metaquotes.wine.MetaTrader5` writes
+/// `net.metaquotes.wine.metatrader5`), so every comparison ignores ASCII case.
 fn under(name: &str, id: &str) -> bool {
-    name == id
-        || (name.len() > id.len() && name.starts_with(id) && name[id.len()..].starts_with('.'))
+    let (n, i) = (name.as_bytes(), id.as_bytes());
+    n.len() >= i.len()
+        && n[..i.len()].eq_ignore_ascii_case(i)
+        && (n.len() == i.len() || n[i.len()] == b'.')
 }
 
 /// The installed bundle id that owns `name`: the longest one that `name` is, or is nested
@@ -254,7 +258,8 @@ pub fn find(ctx: &Ctx, app: &AppInfo, installed: &HashSet<String>, procs: &[Stri
     if let Some(id) = id {
         let dir = lib("Group Containers");
         for n in entries(&dir) {
-            if n == format!("group.{}", id) || n.ends_with(&format!(".{}", id)) {
+            let (l, id_l) = (n.to_ascii_lowercase(), id.to_ascii_lowercase());
+            if l == format!("group.{}", id_l) || l.ends_with(&format!(".{}", id_l)) {
                 add(
                     &mut out,
                     item(
@@ -478,6 +483,14 @@ mod tests {
         assert!(under("com.foo.app", "com.foo.app"));
         assert!(under("com.foo.app.helper", "com.foo.app"));
         assert!(!under("com.foo.application", "com.foo.app"));
+        assert!(under(
+            "net.metaquotes.wine.metatrader5",
+            "net.metaquotes.wine.MetaTrader5"
+        ));
+        assert!(!under(
+            "net.metaquotes.wine.metatrader55",
+            "net.metaquotes.wine.MetaTrader5"
+        ));
         let inst = ids(&["com.google.Chrome", "com.google.Chrome.canary"]);
         assert_eq!(
             owner("com.google.Chrome.canary", &inst),
@@ -518,6 +531,7 @@ mod tests {
             "Saved Application State/com.foo.app.savedState/x",
             "HTTPStorages/com.foo.app.binarycookies",
             "Group Containers/ABCDE12345.com.foo.app/x",
+            "Logs/COM.FOO.APP/x",
             "Preferences/com.foo.app.plist",
             // not Foo's
             "Containers/com.foo.application/x",
@@ -550,6 +564,7 @@ mod tests {
             "/HTTPStorages/com.foo.app.binarycookies",
             "/Group Containers/ABCDE12345.com.foo.app",
             "/Preferences/com.foo.app.plist",
+            "/Logs/COM.FOO.APP",
         ] {
             assert!(
                 paths.iter().any(|p| p == want),
@@ -611,10 +626,12 @@ mod tests {
             "Application Scripts/group.com.apple.calendar/x",
             "Application Scripts/group.is.workflow.shortcuts/x",
             "Application Scripts/BQR82RBBHL.com.kept.app/x",
+            // installed as com.Mixed.Case: same id, different case
+            "Application Support/com.mixed.case/x",
         ] {
             touch(&lib.join(p));
         }
-        let got = orphans(&ctx, &ids(&["com.kept.app"]));
+        let got = orphans(&ctx, &ids(&["com.kept.app", "com.Mixed.Case"]));
         let names: Vec<&str> = got
             .iter()
             .map(|i| i.path.rsplit('/').next().unwrap())
