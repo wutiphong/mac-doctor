@@ -35,6 +35,21 @@ pub fn which(bin: &str) -> Option<PathBuf> {
         .find(|p| is_exec(p))
 }
 
+/// Where commands run through sudo are looked up: never the user's PATH, whose directories
+/// (e.g. /opt/homebrew/bin) are user-writable and would let anything planted there run as root.
+const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+pub const SUDO: &str = "/usr/bin/sudo";
+
+pub fn which_system(bin: &str) -> Option<PathBuf> {
+    if bin.contains('/') {
+        return which(bin);
+    }
+    SYSTEM_PATH
+        .iter()
+        .map(|d| Path::new(d).join(bin))
+        .find(|p| is_exec(p))
+}
+
 fn is_exec(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p)
@@ -57,6 +72,7 @@ pub fn output(argv: &[&str]) -> Option<String> {
 pub fn output_all(argv: &[String]) -> (bool, String) {
     match Command::new(&argv[0])
         .args(&argv[1..])
+        .current_dir(&crate::safety::ctx().home)
         .stdin(Stdio::null())
         .output()
     {
@@ -230,16 +246,23 @@ impl Cmd {
     }
 
     pub fn available(&self) -> bool {
-        which(&self.argv[0]).is_some()
+        if self.sudo {
+            which_system(&self.argv[0]).is_some()
+        } else {
+            which(&self.argv[0]).is_some()
+        }
     }
 
-    pub fn full_argv(&self) -> Vec<String> {
-        let mut v = Vec::new();
-        if self.sudo {
-            v.push("sudo".to_string());
+    /// argv to execute. sudo commands use /usr/bin/sudo and a program from the system
+    /// directories only; a sudo command whose program is not there is not run (`None`).
+    pub fn full_argv(&self) -> Option<Vec<String>> {
+        if !self.sudo {
+            return Some(self.argv.clone());
         }
-        v.extend(self.argv.iter().cloned());
-        v
+        let prog = which_system(&self.argv[0])?;
+        let mut v = vec![SUDO.to_string(), prog.to_string_lossy().into_owned()];
+        v.extend(self.argv[1..].iter().cloned());
+        Some(v)
     }
 }
 
@@ -275,5 +298,17 @@ mod tests {
         assert_eq!(shell_quote("it's $x"), "'it'\\''s $x'");
         let c = Cmd::new("x", &["launchctl", "disable", "system/a b"], true);
         assert_eq!(c.display(), "sudo launchctl disable 'system/a b'");
+        // sudo never resolves through PATH
+        assert_eq!(
+            c.full_argv().unwrap(),
+            vec!["/usr/bin/sudo", "/bin/launchctl", "disable", "system/a b"]
+        );
+        assert!(
+            Cmd::new("x", &["no-such-tool-xyz"], true)
+                .full_argv()
+                .is_none()
+        );
+        let plain = Cmd::new("x", &["brew", "update"], false);
+        assert_eq!(plain.full_argv().unwrap(), vec!["brew", "update"]);
     }
 }

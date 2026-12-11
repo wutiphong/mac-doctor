@@ -43,15 +43,50 @@ pub struct Args {
     #[arg(long)]
     pub report: bool,
     /// Seconds between samples of CPU, memory, network and processes (0.5-10)
-    #[arg(long, default_value_t = metrics::DEFAULT_INTERVAL)]
+    #[arg(long, default_value_t = metrics::DEFAULT_INTERVAL, value_parser = parse_interval)]
     pub interval: f64,
     /// Colour theme (default: the last one picked with `t`, else dark)
     #[arg(long, value_enum)]
     pub theme: Option<theme::Theme>,
 }
 
+extern "C" fn ignore_signal(_: libc::c_int) {}
+
+/// Keeps Ctrl-C / Ctrl-\ from killing mac-doctor while a command runs in the terminal: the
+/// child still gets them (a handler, unlike SIG_IGN, is reset to the default on exec).
+struct SigGuard([libc::sighandler_t; 2]);
+
+impl SigGuard {
+    fn new() -> SigGuard {
+        let h = ignore_signal as *const () as libc::sighandler_t;
+        unsafe {
+            SigGuard([
+                libc::signal(libc::SIGINT, h),
+                libc::signal(libc::SIGQUIT, h),
+            ])
+        }
+    }
+}
+
+impl Drop for SigGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::signal(libc::SIGINT, self.0[0]);
+            libc::signal(libc::SIGQUIT, self.0[1]);
+        }
+    }
+}
+
+fn parse_interval(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.5..=10.0).contains(&v) => Ok(v),
+        _ => Err("must be a number of seconds from 0.5 to 10".into()),
+    }
+}
+
 /// Leave the TUI, run commands with the real terminal (so sudo can prompt), come back.
 fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<()> {
+    let _sig = SigGuard::new();
     terminal::disable_raw_mode()?;
     execute!(
         std::io::stdout(),
@@ -60,9 +95,18 @@ fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<
     )?;
     for c in cmds {
         println!("\n\x1b[1;34m==> {}\x1b[0m\n$ {}", c.label, c.display());
-        let argv = c.full_argv();
+        let Some(argv) = c.full_argv() else {
+            println!(
+                "\x1b[31mnot run: `{}` is not in /usr/bin, /bin, /usr/sbin or /sbin\x1b[0m",
+                c.argv[0]
+            );
+            continue;
+        };
+        // run from HOME, not wherever mac-doctor was started: npx/yarn would otherwise pick
+        // up ./node_modules/.bin or ./.yarnrc of an untrusted checkout
         match std::process::Command::new(&argv[0])
             .args(&argv[1..])
+            .current_dir(&safety::ctx().home)
             .status()
         {
             Ok(s) if s.success() => {}

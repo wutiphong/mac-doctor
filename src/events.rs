@@ -137,6 +137,10 @@ fn thermal_state(token: c_int) -> Option<String> {
 
 /// Register notify(3) names on one shared descriptor; returns (fd, [(token, name)]).
 fn register(names: &[&'static str]) -> Option<(c_int, Vec<(c_int, &'static str)>)> {
+    // libnotify's first registrations race when made from two threads at once (seen in
+    // parallel tests: one of them fails); serialise them.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fd: c_int = -1;
     let mut toks = Vec::new();
     for name in names {
