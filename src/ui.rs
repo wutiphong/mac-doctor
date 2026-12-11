@@ -151,6 +151,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             T_CLEAN if app.cv.sub == BROWSE => {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
             }
+            T_CLEAN if app.cv.sub == crate::app::APPS => {
+                " Enter uninstall  L leftovers of removed apps  Space select  d clean  <-/-> view  s sort  o Finder  ? help"
+            }
             T_CLEAN => {
                 " Space select  a all SAFE  d clean  Enter open  <-/-> view  f filter  s sort  o Finder  T empty Trash  ? help"
             }
@@ -926,6 +929,8 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     let vis = app.clean_visible();
     let keys: Vec<String> = vis.iter().map(|i| i.path.clone()).collect();
     let browse = app.cv.sub == BROWSE;
+    // Uninstall / orphans lists: show why each item is listed instead of a size bar
+    let listed = browse && app.cv.stack.last().is_some_and(|b| b.title.is_some());
     let title = if browse {
         let b = app.cv.stack.last().unwrap();
         let tot: u64 = b
@@ -934,7 +939,10 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             .filter(|i| !i.gone())
             .map(|i| i.kb().unwrap_or(0))
             .sum();
-        format!(" {}  ({}) ", app.ctx.tilde(&b.path), hsize_kb(Some(tot)))
+        match &b.title {
+            Some(t) => format!(" {}  ({}) ", t, hsize_kb(Some(tot))),
+            None => format!(" {}  ({}) ", app.ctx.tilde(&b.path), hsize_kb(Some(tot))),
+        }
     } else {
         format!(" {} ", SUBS[app.cv.sub])
     };
@@ -978,7 +986,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 "[ ]"
             };
-            let info = if browse {
+            let info = if browse && !listed {
                 let n = ((10 * kb.unwrap_or(0) / maxkb) as usize).min(10);
                 format!("[{}{}]", "#".repeat(n), " ".repeat(10 - n))
             } else {

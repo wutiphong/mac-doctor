@@ -850,6 +850,9 @@ impl Item {
     pub fn set_level(&self, l: Level) {
         self.level.store(l as u8, Ordering::Relaxed);
     }
+    pub fn set_extra(&self, e: impl Into<String>) {
+        *self.extra.lock().unwrap() = e.into();
+    }
     pub fn get_extra(&self) -> String {
         self.extra.lock().unwrap().clone()
     }

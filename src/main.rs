@@ -9,6 +9,7 @@ mod safety;
 mod startup;
 mod theme;
 mod ui;
+mod uninstall;
 mod util;
 
 use std::io::{IsTerminal, Write};

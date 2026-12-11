@@ -15,6 +15,7 @@ use crate::metrics::{self, Metrics, ProcInfo};
 use crate::runner;
 use crate::safety::{self, Ctx};
 use crate::startup::{self, Scope, StartupItem};
+use crate::uninstall;
 use crate::util::{self, Cmd, hsize_kb};
 
 pub const TABS: [&str; 5] = [
@@ -37,6 +38,7 @@ pub const SUBS: [&str; 6] = [
     "Apps",
     "Browse",
 ];
+pub const APPS: usize = 4;
 pub const BROWSE: usize = 5;
 pub const FILTERS: [Option<Level>; 4] = [
     None,
@@ -152,6 +154,9 @@ fn nav(code: KeyCode, cur: usize, page: usize) -> Option<isize> {
 
 pub struct BrowseLevel {
     pub path: String,
+    /// A list built by the app (Uninstall, orphans) instead of a folder: shown with this
+    /// title and each item's `extra` (why it is listed) instead of a size bar.
+    pub title: Option<String>,
     pub items: Vec<Arc<Item>>,
     pub pos: Pos,
     /// Set when the level is left: its pending size walks stop.
@@ -231,6 +236,9 @@ pub enum Action {
         how: RunIn,
     },
     RemoveAgent(StartupItem),
+    /// Not confirmed actions: slow lookups run after a "Working..." frame.
+    Uninstall(String),
+    Orphans,
 }
 
 /// Where approved commands run. sudo commands always go to the terminal, whatever this says.
@@ -876,6 +884,16 @@ impl App {
                     it.set_selected(false);
                 }
             }
+            KeyCode::Enter if self.cv.sub == APPS => {
+                if let Some(it) = cur {
+                    self.busy = Some("Looking for the app's files...".into());
+                    self.deferred = Some(Action::Uninstall(it.path.clone()));
+                }
+            }
+            KeyCode::Char('L') if self.cv.sub == APPS => {
+                self.busy = Some("Looking for leftovers of removed apps...".into());
+                self.deferred = Some(Action::Orphans);
+            }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(it) = cur {
                     if it.isdir {
@@ -931,6 +949,7 @@ impl App {
                 }
                 self.cv.stack.push(BrowseLevel {
                     path: path.to_string(),
+                    title: None,
                     items,
                     pos: Pos::default(),
                     cancel,
@@ -977,7 +996,47 @@ impl App {
         }
         let n = plan.trash.len() + plan.cmds.len();
         let lines = plan.lines(self.ctx);
-        self.confirm(format!("Clean {} item(s)?", n), lines, Action::Clean(plan));
+        // an application goes too: type its name, like other hard-to-undo actions
+        let app = plan
+            .trash
+            .iter()
+            .find(|(i, _)| i.path.ends_with(".app"))
+            .and_then(|(i, _)| {
+                std::path::Path::new(&i.path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            });
+        match app {
+            Some(name) => self.confirm_typed(
+                format!("Clean {} item(s), including an app?", n),
+                lines,
+                Action::Clean(plan),
+                name,
+            ),
+            None => self.confirm(format!("Clean {} item(s)?", n), lines, Action::Clean(plan)),
+        }
+    }
+
+    /// Show a list the app built (Uninstall, orphans) as a Browse level; sizes are measured
+    /// in the background and stop when the level is left.
+    fn open_list(&mut self, path: &str, title: String, items: Vec<cleaner::Item>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let items: Vec<Arc<Item>> = items.into_iter().map(Arc::new).collect();
+        for it in &items {
+            cleaner::measure_group(vec![it.clone()], Some(cancel.clone()));
+        }
+        if self.cv.sub != BROWSE {
+            self.cv.prev_sub = Some(self.cv.sub);
+            self.cv.stack.clear();
+            self.cv.sub = BROWSE;
+        }
+        self.cv.stack.push(BrowseLevel {
+            path: path.to_string(),
+            title: Some(title),
+            items,
+            pos: Pos::default(),
+            cancel,
+        });
     }
 
     fn ask_empty_trash(&mut self) {
@@ -1348,6 +1407,7 @@ impl App {
                 "  [ ] or Left/Right  switch view (Candidates, Projects, Large, Downloads, Apps, Browse)",
                 "  Up/Down j/k  move        Space  select        a  select all SAFE in view",
                 "  Enter  open folder   Esc/Bksp  back   (in Browse: Right open, Left back)   n  clear",
+                "  Apps: Enter  uninstall (app + its files)   L  leftovers of removed apps",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
                 "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
                 "",
@@ -1535,6 +1595,34 @@ impl App {
                     }
                     self.after(then);
                 }
+            }
+            Action::Uninstall(path) => {
+                let app = uninstall::AppInfo::read(&path);
+                let installed = uninstall::installed_ids(self.ctx);
+                let items =
+                    uninstall::find(self.ctx, &app, &installed, &uninstall::running_paths());
+                let n = items.len() - 1;
+                let blocked = items[0].level() == Level::Careful;
+                self.open_list(&path, format!("Uninstall {}", app.name), items);
+                self.flash(if blocked {
+                    format!("{}: the app itself can't be removed here - see its row.", app.name)
+                } else {
+                    format!(
+                        "{} related item(s). a selects the app + exact bundle-id matches, d moves them to the Trash.",
+                        n
+                    )
+                });
+            }
+            Action::Orphans => {
+                let installed = uninstall::installed_ids(self.ctx);
+                let items = uninstall::orphans(self.ctx, &installed);
+                let n = items.len();
+                let lib = self.ctx.lib("");
+                self.open_list(&lib, "Leftovers of removed apps".into(), items);
+                self.flash(format!(
+                    "{} folder(s) named after apps that are not installed. All REVIEW: check each one (CLI tools land here too).",
+                    n
+                ));
             }
             Action::RemoveAgent(it) => {
                 let target = format!("gui/{}/{}", self.uid, it.label);

@@ -71,13 +71,21 @@ so a fake HOME never sends files to the real user's Trash.
   `launchctl print-disabled`, running from `launchctl list` / `launchctl print system`.
   Toggle = `launchctl disable|enable` + `bootout|bootstrap` (reversible). Remove = own agents only.
   Enter = details view from `launchctl print` (read-only; falls back to the plist if not loaded).
+- `uninstall.rs` - app uninstaller (Apps view: Enter) and orphans (Apps view: `L`). Leftovers by
+  bundle id in ~/Library (`ID_DIRS`, an id nested under a *longer* installed id belongs to that
+  app), app groups and app-name folders as REVIEW. Preferences (protected tree), LaunchAgents
+  (need bootout: Startup tab) and system-wide files are `Mode::Manual` with instructions.
+  Orphans: id-named entries no installed app / embedded bundle / pluginkit extension / launchd
+  label owns; Apple ids skipped; all REVIEW. Shown as a titled Browse level (`BrowseLevel.title`);
+  a plan containing an `.app` needs the app name typed.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 
 ## Status
 - Built and smoke-tested on macOS 27.2 / Apple M4 (tmux-driven, fake HOME): dashboard,
   cleaner `a` -> `d` -> `y` regression, startup refusal of managed agents, kill refusal.
-- Not yet exercised for real: sudo tasks, launchctl enable/disable, Finder trash path with
+- Not yet exercised for real: uninstalling a real app (root-owned apps in /Applications may need
+  Finder's admin prompt), sudo tasks, launchctl enable/disable, Finder trash path with
   Put Back, Empty Trash, Apps-tab trashing. Try these by hand first.
 
 ## Ideas
