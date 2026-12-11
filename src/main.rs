@@ -94,11 +94,16 @@ fn run_in_terminal(term: &mut DefaultTerminal, cmds: &[Cmd]) -> std::io::Result<
         cursor::Show
     )?;
     for c in cmds {
-        println!("\n\x1b[1;34m==> {}\x1b[0m\n$ {}", c.label, c.display());
+        // labels/paths come from file names and plists: no raw escape sequences to the tty
+        println!(
+            "\n\x1b[1;34m==> {}\x1b[0m\n$ {}",
+            util::printable(&c.label),
+            util::printable(&c.display())
+        );
         let Some(argv) = c.full_argv() else {
             println!(
                 "\x1b[31mnot run: `{}` is not in /usr/bin, /bin, /usr/sbin or /sbin\x1b[0m",
-                c.argv[0]
+                util::printable(&c.argv[0])
             );
             continue;
         };
@@ -148,6 +153,13 @@ fn run(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<u64> {
         if app.quit {
             break;
         }
+        if let Some(p) = util::BG_PANIC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            app.flash(format!("Background task failed: {}", p));
+        }
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
@@ -177,7 +189,32 @@ fn main() {
             .or_else(|| theme::load(safety::ctx()))
             .unwrap_or(theme::Theme::Dark),
     );
+    // rayon jobs (size walks) report panics through the hook below instead of aborting
+    let _ = rayon::ThreadPoolBuilder::new()
+        .panic_handler(|_| {})
+        .build_global();
     let mut term = ratatui::init();
+    // ratatui's hook restores the terminal on *any* panic; only do that for the main thread.
+    // A background thread's panic is shown in the TUI, which keeps running.
+    let restore_and_report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            restore_and_report(info);
+        } else {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".into());
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            *util::BG_PANIC.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("{}{}", msg, at));
+        }
+    }));
     let res = run(&mut term, args);
     ratatui::restore();
     match res {

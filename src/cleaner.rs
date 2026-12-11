@@ -2,12 +2,14 @@
 //! old downloads and applications. Sizes are measured with a parallel in-process walker
 //! (no `du`/`find` subprocesses).
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -789,6 +791,29 @@ impl Item {
             gone: AtomicBool::new(false),
         }
     }
+    /// Like `new` when the caller already knows whether it is a directory (no lstat).
+    pub fn with_isdir(
+        label: impl Into<String>,
+        path: impl Into<String>,
+        level: Level,
+        mode: Mode,
+        isdir: bool,
+    ) -> Item {
+        Item {
+            label: label.into(),
+            path: path.into(),
+            mode,
+            cmd: None,
+            fallback: None,
+            note: String::new(),
+            isdir,
+            level: AtomicU8::new(level as u8),
+            kb: AtomicU64::new(UNKNOWN),
+            extra: Mutex::new(String::new()),
+            selected: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        }
+    }
     pub fn note(mut self, n: &str) -> Item {
         self.note = n.into();
         self
@@ -894,18 +919,29 @@ pub fn file_kb(p: &str) -> u64 {
 
 /// Like `du -sk`: allocated blocks, symlinks not followed, hard links counted once.
 pub fn dir_kb(p: &Path) -> u64 {
+    dir_kb_cancel(p, None).unwrap_or(0)
+}
+
+/// `dir_kb` that gives up (`None`) as soon as `cancel` is set.
+pub fn dir_kb_cancel(p: &Path, cancel: Option<&AtomicBool>) -> Option<u64> {
     let Ok(md) = fs::symlink_metadata(p) else {
-        return 0;
+        return Some(0);
     };
     let seen = Mutex::new(HashSet::new());
     let mut bytes = md.blocks() * 512;
     if md.is_dir() {
-        bytes += walk_bytes(p, &seen);
+        bytes += walk_bytes(p, &seen, cancel);
     }
-    bytes / 1024
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
+    Some(bytes / 1024)
 }
 
-fn walk_bytes(p: &Path, seen: &Mutex<HashSet<(u64, u64)>>) -> u64 {
+fn walk_bytes(p: &Path, seen: &Mutex<HashSet<(u64, u64)>>, cancel: Option<&AtomicBool>) -> u64 {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return 0;
+    }
     let Ok(rd) = fs::read_dir(p) else { return 0 };
     let ents: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
     ents.par_iter()
@@ -917,19 +953,42 @@ fn walk_bytes(p: &Path, seen: &Mutex<HashSet<(u64, u64)>>) -> u64 {
             }
             let mut b = md.blocks() * 512;
             if md.is_dir() {
-                b += walk_bytes(&e.path(), seen);
+                b += walk_bytes(&e.path(), seen, cancel);
             }
             b
         })
         .sum()
 }
 
-pub fn measure(it: &Arc<Item>) {
-    measure_group(vec![it.clone()]);
+/// Recent folder sizes by path, so Browse doesn't walk the same tree again when the user
+/// drills down or goes back. Explicit re-measures (`r`, after cleaning) always walk.
+static SIZES: Mutex<Option<HashMap<String, (u64, Instant)>>> = Mutex::new(None);
+const SIZE_TTL: Duration = Duration::from_secs(120);
+
+fn cached_size(path: &str) -> Option<u64> {
+    let g = SIZES.lock().unwrap();
+    g.as_ref()?
+        .get(path)
+        .filter(|(_, t)| t.elapsed() < SIZE_TTL)
+        .map(|(kb, _)| *kb)
 }
 
-/// Measure several items that share one path with a single walk.
-pub fn measure_group(items: Vec<Arc<Item>>) {
+fn store_size(path: &str, kb: u64) {
+    let mut g = SIZES.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 50_000 {
+        m.retain(|_, (_, t)| t.elapsed() < SIZE_TTL);
+    }
+    m.insert(path.to_string(), (kb, Instant::now()));
+}
+
+pub fn measure(it: &Arc<Item>) {
+    measure_group(vec![it.clone()], None);
+}
+
+/// Measure several items that share one path with a single walk. With `cancel`, the walk
+/// stops when it is set (the Browse level was left) and the items stay unmeasured.
+pub fn measure_group(items: Vec<Arc<Item>>, cancel: Option<Arc<AtomicBool>>) {
     let Some(first) = items.first().cloned() else {
         return;
     };
@@ -939,12 +998,17 @@ pub fn measure_group(items: Vec<Arc<Item>>) {
     PENDING.fetch_add(1, Ordering::Relaxed);
     rayon::spawn(move || {
         let kb = if first.isdir {
-            dir_kb(Path::new(&first.path))
+            dir_kb_cancel(Path::new(&first.path), cancel.as_deref())
         } else {
-            file_kb(&first.path)
+            Some(file_kb(&first.path))
         };
-        for it in &items {
-            it.set_kb(Some(kb));
+        if let Some(kb) = kb {
+            if first.isdir {
+                store_size(&first.path, kb);
+            }
+            for it in &items {
+                it.set_kb(Some(kb));
+            }
         }
         PENDING.fetch_sub(1, Ordering::Relaxed);
     });
@@ -1415,44 +1479,57 @@ pub fn scan_apps(ctx: &Ctx, out: &Shared) {
 
 // ------------------------------------------------------------------ browse
 
-pub fn list_dir(ctx: &Ctx, path: &str, parent_level: Level) -> Result<Vec<Arc<Item>>, String> {
+pub fn list_dir(
+    ctx: &Ctx,
+    path: &str,
+    parent_level: Level,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<Arc<Item>>, String> {
     let rd = fs::read_dir(path)
         .map_err(|e| format!("Cannot open {}: {} (Full Disk Access?)", ctx.tilde(path), e))?;
     let mut items = Vec::new();
-    let mut names: Vec<String> = rd
+    // one lstat per entry (DirEntry::metadata does not follow links)
+    let mut ents: Vec<(String, Option<fs::Metadata>)> = rd
         .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().ok(),
+            )
+        })
         .collect();
-    names.sort();
+    ents.sort_by(|a, b| a.0.cmp(&b.0));
     let level = if matches!(parent_level, Level::Safe | Level::Careful) {
         parent_level
     } else {
         Level::None
     };
-    for n in names {
+    for (n, md) in ents {
         let p = if path == "/" {
             format!("/{}", n)
         } else {
             format!("{}/{}", path, n)
         };
-        let probe = Item::new("", p.clone(), level, Mode::File);
-        let isdir = probe.isdir;
-        let mut it = Item::new(
+        let isdir = md.as_ref().is_some_and(|m| m.is_dir());
+        let mut it = Item::with_isdir(
             if isdir { format!("{}/", n) } else { n },
             p,
             level,
             if isdir { Mode::Dir } else { Mode::File },
+            isdir,
         );
-        it.isdir = isdir;
         if managed::is_managed_path(&it.path) {
             it.set_level(Level::Careful);
             it.note = "Company-managed / security software. Do not remove.".into();
         }
         let it = Arc::new(it);
         if isdir {
-            measure(&it);
+            match cached_size(&it.path) {
+                Some(kb) => it.set_kb(Some(kb)),
+                None => measure_group(vec![it.clone()], Some(cancel.clone())),
+            }
         } else {
-            it.set_kb(Some(file_kb(&it.path)));
+            it.set_kb(Some(md.map(|m| m.blocks() * 512 / 1024).unwrap_or(0)));
         }
         items.push(it);
     }
@@ -1469,14 +1546,16 @@ pub struct Plan {
 
 impl Plan {
     pub fn build(ctx: &Ctx, mut targets: Vec<Arc<Item>>) -> Plan {
+        // parents before children; drop items already covered by a kept parent (or a
+        // duplicate path) by looking up each item's ancestors: O(n * depth), not O(n^2)
         targets.sort_by_key(|i| i.path.len());
         let mut kept: Vec<Arc<Item>> = Vec::new();
+        let mut kept_paths: HashSet<String> = HashSet::new();
         for it in targets {
-            // drop items already covered by a selected parent
-            if !kept
-                .iter()
-                .any(|k| it.path.starts_with(&format!("{}/", k.path)) || it.path == k.path)
-            {
+            let covered = std::iter::successors(Some(Path::new(&it.path)), |p| p.parent())
+                .any(|a| a.to_str().is_some_and(|s| kept_paths.contains(s)));
+            if !covered {
+                kept_paths.insert(it.path.clone());
                 kept.push(it);
             }
         }
@@ -1577,7 +1656,13 @@ impl Plan {
     pub fn trash_paths(&self, ctx: &Ctx, errors: &mut Vec<String>) -> Vec<String> {
         let mut paths = Vec::new();
         for (it, m) in &self.trash {
-            if *m == Eff::Contents {
+            if *m == Eff::Contents && safety::is_symlink(&it.path) {
+                // read_dir would follow it and empty whatever folder it points to
+                errors.push(format!(
+                    "{}: is a symlink to another folder, skipped",
+                    ctx.tilde(&it.path)
+                ));
+            } else if *m == Eff::Contents {
                 match fs::read_dir(&it.path) {
                     Ok(rd) => {
                         for e in rd.filter_map(Result::ok) {
@@ -1690,7 +1775,7 @@ mod tests {
         fs::write(root.join("a"), vec![1u8; 64 * 1024]).unwrap();
         symlink(&big, root.join("link")).unwrap();
         let kb = dir_kb(&root);
-        assert!(kb >= 64 && kb < 512, "kb={}", kb);
+        assert!((64..512).contains(&kb), "kb={}", kb);
     }
 
     #[test]
@@ -1734,7 +1819,7 @@ mod tests {
         fs::write(la.join("com.example.mine.plist"), "x").unwrap();
         let ctx = Ctx::new(home.to_str().unwrap());
         // Browse gives entries Level::None; list_dir now marks managed ones CAREFUL
-        let items = list_dir(&ctx, la.to_str().unwrap(), Level::None).unwrap();
+        let items = list_dir(&ctx, la.to_str().unwrap(), Level::None, Default::default()).unwrap();
         let z = items
             .iter()
             .find(|i| i.path.ends_with("zscaler.tray.plist"))
@@ -1845,5 +1930,58 @@ mod tests {
                 .filter(|l| !l.is_empty())
                 .all(|l| l.starts_with('#'))
         );
+    }
+
+    #[test]
+    fn plan_dedupes_nested_and_duplicate_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        fs::create_dir_all(home.join("Library/Caches/a/b")).unwrap();
+        fs::create_dir_all(home.join("Library/Caches/c")).unwrap();
+        let ctx = Ctx::new(home.to_str().unwrap());
+        let mk = |p: &str| {
+            Arc::new(Item::new(
+                p,
+                format!("{}/Library/Caches/{}", ctx.home, p),
+                Level::Safe,
+                Mode::Dir,
+            ))
+        };
+        let plan = Plan::build(&ctx, vec![mk("a/b"), mk("a"), mk("c"), mk("a"), mk("ab")]);
+        let mut got: Vec<&str> = plan.trash.iter().map(|(i, _)| i.label.as_str()).collect();
+        got.sort();
+        assert_eq!(got, vec!["a", "ab", "c"]); // "ab" is not inside "a"
+    }
+
+    #[test]
+    fn symlinked_contents_folder_is_skipped_and_walks_cancel() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let docs = home.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("thesis.txt"), "keep").unwrap();
+        fs::create_dir_all(home.join("Library")).unwrap();
+        symlink(&docs, home.join("Library/Logs")).unwrap();
+        let ctx = Ctx::new(home.to_str().unwrap());
+        let mut it = Item::new(
+            "logs",
+            home.join("Library/Logs").to_string_lossy(),
+            Level::Safe,
+            Mode::Contents,
+        );
+        it.isdir = true;
+        let plan = Plan {
+            trash: vec![(Arc::new(it), Eff::Contents)],
+            cmds: vec![],
+            skipped: vec![],
+        };
+        let mut errs = vec![];
+        let paths = plan.trash_paths(&ctx, &mut errs);
+        assert!(paths.is_empty(), "{:?}", paths);
+        assert!(errs[0].contains("symlink"), "{:?}", errs);
+        // a cancelled walk reports nothing instead of a partial size
+        let stop = AtomicBool::new(true);
+        assert_eq!(dir_kb_cancel(&docs, Some(&stop)), None);
+        assert!(dir_kb_cancel(&docs, None).unwrap() > 0);
     }
 }

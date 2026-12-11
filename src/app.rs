@@ -80,6 +80,9 @@ const CRITICAL_PROCS: &[&str] = &[
 pub struct Pos {
     pub state: TableState,
     pub key: Option<String>,
+    /// Key of the row the last frame showed as current: key handlers act on that item even
+    /// if the list re-sorted since (sizes being measured, new process samples).
+    pub shown: Option<String>,
 }
 
 impl Pos {
@@ -98,7 +101,23 @@ impl Pos {
         if self.key.is_some() {
             self.key = Some(keys[idx].clone());
         }
+        self.shown = Some(keys[idx].clone());
         Some(idx)
+    }
+    /// For key handling: the row the user saw highlighted, wherever it is now.
+    pub fn sync_for_key(&mut self, keys: &[String]) -> Option<usize> {
+        if let Some(i) = self
+            .shown
+            .as_ref()
+            .and_then(|k| keys.iter().position(|x| x == k))
+        {
+            self.state.select(Some(i));
+            if self.key.is_some() {
+                self.key = Some(keys[i].clone());
+            }
+            return Some(i);
+        }
+        self.sync(keys)
     }
     pub fn set(&mut self, idx: isize, keys: &[String]) {
         if keys.is_empty() {
@@ -134,6 +153,14 @@ pub struct BrowseLevel {
     pub path: String,
     pub items: Vec<Arc<Item>>,
     pub pos: Pos,
+    /// Set when the level is left: its pending size walks stop.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Drop for BrowseLevel {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct CleanerView {
@@ -194,6 +221,8 @@ pub enum Action {
         name: String,
         sig: i32,
         sudo: bool,
+        /// `util::proc_ident` when confirmed; the signal is only sent if it still matches.
+        ident: Option<String>,
     },
     Run {
         cmds: Vec<Cmd>,
@@ -382,9 +411,9 @@ impl App {
             self.uid,
         );
         std::thread::spawn(move || {
+            let _done = util::ClearOnDrop(loading); // also if the scan panics
             let r = startup::scan(ctx, uid);
             *items.lock().unwrap() = r;
-            loading.store(false, Ordering::SeqCst);
         });
     }
 
@@ -501,7 +530,7 @@ impl App {
             }
         }
         for (_, g) in groups {
-            cleaner::measure_group(g);
+            cleaner::measure_group(g, None);
         }
     }
 
@@ -718,7 +747,7 @@ impl App {
         if self.cv.sub == BROWSE && self.cv.stack.is_empty() {
             self.cv.sub = 0;
         }
-        let cur_idx = self.clean_pos().sync(&keys);
+        let cur_idx = self.clean_pos().sync_for_key(&keys);
         let cur = cur_idx.map(|i| vis[i].clone());
         let page = self.page;
         if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), page) {
@@ -831,7 +860,8 @@ impl App {
     }
 
     fn open_dir(&mut self, path: &str, level: Level) {
-        match cleaner::list_dir(self.ctx, path, level) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        match cleaner::list_dir(self.ctx, path, level, cancel.clone()) {
             Ok(items) => {
                 if self.cv.sub != BROWSE {
                     self.cv.prev_sub = Some(self.cv.sub);
@@ -842,6 +872,7 @@ impl App {
                     path: path.to_string(),
                     items,
                     pos: Pos::default(),
+                    cancel,
                 });
             }
             Err(e) => self.flash(e),
@@ -912,7 +943,7 @@ impl App {
         let m = self.metrics();
         let vis = self.proc_visible(&m);
         let keys: Vec<String> = vis.iter().map(|p| p.pid.to_string()).collect();
-        let cur_idx = self.pv.pos.sync(&keys);
+        let cur_idx = self.pv.pos.sync_for_key(&keys);
         let cur = cur_idx.map(|i| vis[i].clone());
         if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
             self.pv.pos.set(n, &keys);
@@ -980,6 +1011,7 @@ impl App {
                     name: p.name.clone(),
                     sig,
                     sudo,
+                    ident: util::proc_ident(p.pid),
                 };
                 if force || sudo {
                     self.confirm_typed(title, lines, action, p.name.clone());
@@ -1013,7 +1045,7 @@ impl App {
     fn key_start(&mut self, k: KeyEvent) {
         let vis = self.startup_visible();
         let keys: Vec<String> = vis.iter().map(|i| i.plist.clone()).collect();
-        let cur_idx = self.sv.pos.sync(&keys);
+        let cur_idx = self.sv.pos.sync_for_key(&keys);
         let cur = cur_idx.map(|i| vis[i].clone());
         if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
             self.sv.pos.set(n, &keys);
@@ -1127,7 +1159,7 @@ impl App {
         if self.mv.sub == 0 {
             let list = self.checks.list.lock().unwrap().clone();
             let keys: Vec<String> = list.iter().map(|c| c.name.to_string()).collect();
-            let cur_idx = self.mv.pos_h.sync(&keys);
+            let cur_idx = self.mv.pos_h.sync_for_key(&keys);
             if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
                 self.mv.pos_h.set(n, &keys);
                 return;
@@ -1164,7 +1196,7 @@ impl App {
             }
         } else {
             let keys: Vec<String> = self.mv.tasks.iter().map(|t| t.name.to_string()).collect();
-            let cur_idx = self.mv.pos_t.sync(&keys);
+            let cur_idx = self.mv.pos_t.sync_for_key(&keys);
             if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
                 self.mv.pos_t.set(n, &keys);
                 return;
@@ -1349,7 +1381,17 @@ impl App {
                 name,
                 sig,
                 sudo,
+                ident,
             } => {
+                // the user may have taken a while to type the name: if the pid now belongs
+                // to another process (exited + reused), don't signal it
+                if ident.is_none() || util::proc_ident(pid) != ident {
+                    self.flash(format!(
+                        "{} (pid {}) is no longer the same process - nothing sent.",
+                        name, pid
+                    ));
+                    return;
+                }
                 if sudo {
                     let s = if sig == libc::SIGKILL {
                         "-KILL"
@@ -1454,4 +1496,24 @@ fn startup_refusal(it: &StartupItem) -> Option<String> {
         return Some("Apple system item - not changeable here.".into());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_act_on_the_row_that_was_shown() {
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut p = Pos::default();
+        // drawn: A on top, user hasn't moved
+        assert_eq!(p.sync(&keys(&["A", "B", "C"])), Some(0));
+        // list re-sorted before the key arrived: B is now first
+        assert_eq!(p.sync_for_key(&keys(&["B", "A", "C"])), Some(1));
+        // the next frame still stays at the top (no following until the user moves)
+        assert_eq!(p.sync(&keys(&["B", "A", "C"])), Some(1));
+        let mut q = Pos::default();
+        assert_eq!(q.sync(&keys(&["A", "B"])), Some(0));
+        assert_eq!(q.sync(&keys(&["B", "A"])), Some(0));
+    }
 }

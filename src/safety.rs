@@ -237,6 +237,23 @@ const FINDER_DELETE: &[&str] = &[
     "end run",
 ];
 
+/// Check a batch again right before handing it to `trash`/Finder (both resolve symlinks):
+/// a path that became a symlink since the first check is moved as a link instead, and one
+/// that no longer passes `can_trash` is skipped.
+fn recheck(ctx: &Ctx, batch: &[String], errors: &mut Vec<String>) -> Vec<String> {
+    let mut ok = Vec::with_capacity(batch.len());
+    for p in batch.iter().filter(|p| lexists(p)) {
+        if !ctx.can_trash(p) {
+            errors.push(format!("{}: protected, skipped", ctx.tilde(p)));
+        } else if is_symlink(p) {
+            rename_to_trash(ctx, p, errors);
+        } else {
+            ok.push(p.clone());
+        }
+    }
+    ok
+}
+
 /// Move paths to the Trash. Every path must already have passed `can_trash`.
 /// Returns error strings (empty on full success).
 pub fn move_to_trash(ctx: &Ctx, paths: &[String], mode: TrashMode) -> Vec<String> {
@@ -255,6 +272,7 @@ pub fn move_to_trash(ctx: &Ctx, paths: &[String], mode: TrashMode) -> Vec<String
     if mode == TrashMode::System {
         if !rest.is_empty() && Path::new("/usr/bin/trash").exists() {
             for c in rest.chunks(200) {
+                let c = recheck(ctx, c, &mut errors);
                 let _ = Command::new("/usr/bin/trash")
                     .args(c)
                     .stdin(Stdio::null())
@@ -265,12 +283,16 @@ pub fn move_to_trash(ctx: &Ctx, paths: &[String], mode: TrashMode) -> Vec<String
             rest.retain(|p| lexists(p));
         }
         for c in rest.chunks(100) {
-            let mut cmd = Command::new("osascript");
+            let c = recheck(ctx, c, &mut errors);
+            if c.is_empty() {
+                continue;
+            }
+            let mut cmd = Command::new("/usr/bin/osascript");
             for line in FINDER_DELETE {
                 cmd.arg("-e").arg(line);
             }
             match cmd
-                .args(c)
+                .args(&c)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -373,7 +395,7 @@ mod tests {
         let link = format!("{}/Library/Caches/evil", c.home);
         symlink(&outside, &link).unwrap();
         // even in System mode a symlink only goes through rename()
-        let errs = move_to_trash(&c, &[link.clone()], TrashMode::System);
+        let errs = move_to_trash(&c, std::slice::from_ref(&link), TrashMode::System);
         assert!(errs.is_empty(), "{:?}", errs);
         assert!(!lexists(&link));
         assert!(outside.join("precious.txt").exists());
@@ -384,7 +406,7 @@ mod tests {
     fn move_refuses_protected_even_if_asked() {
         let (_d, c) = fake_home();
         let doc = format!("{}/Documents", c.home);
-        let errs = move_to_trash(&c, &[doc.clone()], TrashMode::RenameOnly);
+        let errs = move_to_trash(&c, std::slice::from_ref(&doc), TrashMode::RenameOnly);
         assert_eq!(errs.len(), 1);
         assert!(Path::new(&doc).is_dir());
     }
@@ -398,5 +420,27 @@ mod tests {
             assert!(move_to_trash(&c, &[f], TrashMode::RenameOnly).is_empty());
         }
         assert_eq!(fs::read_dir(&c.trash).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn recheck_moves_a_swapped_in_symlink_as_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let outside = d.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious"), "keep").unwrap();
+        fs::create_dir_all(home.join(".Trash")).unwrap();
+        fs::create_dir_all(home.join("Library/Caches/x")).unwrap();
+        let c = Ctx::new(home.to_str().unwrap());
+        let p = home.join("Library/Caches/x").to_string_lossy().into_owned();
+        // checked as a folder, then swapped for a symlink before the trash call
+        fs::remove_dir(&p).unwrap();
+        std::os::unix::fs::symlink(&outside, &p).unwrap();
+        let mut errs = vec![];
+        let left = recheck(&c, std::slice::from_ref(&p), &mut errs);
+        assert!(left.is_empty(), "symlink must not reach trash/Finder");
+        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(outside.join("precious").exists());
+        assert!(!lexists(&p));
     }
 }

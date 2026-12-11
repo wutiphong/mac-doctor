@@ -473,9 +473,16 @@ pub fn spawn(interval: Duration) -> Arc<Mutex<Metrics>> {
         loop {
             s.want_procs = WANT_PROCS.load(Ordering::Relaxed);
             s.sample();
-            let ev = crate::events::STATE.lock().unwrap().clone();
-            crate::events::apply(&ev, &mut s.m);
-            *out.lock().unwrap() = s.m.clone();
+            // read the event values while holding the shared lock, so an event published
+            // between reading and storing can't be overwritten by this older snapshot
+            // (events::publish never holds STATE while it waits for this lock)
+            {
+                // scoped: the lock must be released before the sleep below
+                let mut g = out.lock().unwrap();
+                let ev = crate::events::STATE.lock().unwrap().clone();
+                crate::events::apply(&ev, &mut s.m);
+                *g = s.m.clone();
+            }
             std::thread::sleep(interval);
         }
     });

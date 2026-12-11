@@ -7,7 +7,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Gauge, Paragraph, Row, Sparkline, Table, Tabs, Wrap,
+    Block, Borders, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
 use crate::app::*;
@@ -416,12 +416,6 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         _ => None,
     };
     let w = (area.width.saturating_sub(4)).min(110);
-    let maxl = area.height.saturating_sub(8) as usize;
-    let shown: Vec<Line> = lines
-        .iter()
-        .take(maxl)
-        .map(|l| Line::from(l.as_str()))
-        .collect();
     // Empty Trash: size is measured in the background and filled in when ready
     let trash_line = matches!(
         app.modal,
@@ -435,10 +429,35 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Some(None) => "Trash size: unknown without Full Disk Access".to_string(),
         Some(Some(kb)) => format!("Trash size: {}", hsize_kb(Some(kb))),
     });
-    let h = shown.len() as u16
-        + 4
-        + if typed.is_some() { 3 } else { 0 }
-        + if trash_line.is_some() { 1 } else { 0 };
+    // Height from *wrapped* rows, with the prompt / typed input always kept on screen.
+    let inner_w = w.saturating_sub(2).max(1) as usize;
+    let rows_of = |s: &str| s.chars().count().max(1).div_ceil(inner_w);
+    let mut fixed = 2 + 1 + rows_of(prompt); // borders, blank, prompt
+    if let Some(t) = &trash_line {
+        fixed += rows_of(t);
+    }
+    if let Some((ph, input)) = &typed {
+        fixed += rows_of(&format!("Type {} to confirm:", ph))
+            + rows_of(&format!("> {}_   matches", input))
+            + 1;
+    }
+    let avail = (area.height as usize).saturating_sub(fixed).max(1);
+    let total: usize = lines.iter().map(|l| rows_of(l)).sum();
+    let mut used = 0;
+    let mut shown: Vec<Line> = Vec::new();
+    for l in lines.iter() {
+        let r = rows_of(l);
+        // when everything doesn't fit, stop one row early and say so
+        let budget = if total > avail { avail - 1 } else { avail };
+        if used + r > budget {
+            shown.push(Line::from("..."));
+            used += 1;
+            break;
+        }
+        shown.push(Line::from(l.as_str()));
+        used += r;
+    }
+    let h = (used + fixed).min(area.height as usize) as u16;
     let r = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -825,11 +844,36 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!(" {} ", SUBS[app.cv.sub])
     };
+    // Only the rows on screen are built (a Browse folder can hold 10^5 entries).
+    app.page = list_a.height.saturating_sub(3) as usize;
+    let page = app.page.max(1);
+    let pos = app.clean_pos();
+    let cur = pos.sync(&keys);
+    let mut offset = pos.state.offset();
+    if let Some(c) = cur {
+        if c < offset {
+            offset = c;
+        } else if c >= offset + page {
+            offset = c + 1 - page;
+        }
+    }
+    offset = offset.min(keys.len().saturating_sub(page));
+    *pos.state.offset_mut() = offset;
+    let end = (offset + page).min(vis.len());
+    let window = &vis[offset..end];
     // one read per item: sizes change under us while measuring (a second, larger read
     // would push the bar past 10 and underflow `10 - n`)
-    let kbs: Vec<Option<u64>> = vis.iter().map(|i| i.kb()).collect();
-    let maxkb = kbs.iter().map(|k| k.unwrap_or(0)).max().unwrap_or(1).max(1);
-    let rows: Vec<Row> = vis
+    let kbs: Vec<Option<u64>> = window.iter().map(|i| i.kb()).collect();
+    let maxkb = if browse {
+        vis.iter()
+            .map(|i| i.kb().unwrap_or(0))
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        1
+    };
+    let rows: Vec<Row> = window
         .iter()
         .zip(&kbs)
         .map(|(it, kb)| {
@@ -861,11 +905,9 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
             .style(st)
         })
         .collect();
-    app.page = list_a.height.saturating_sub(3) as usize;
     let empty = vis.is_empty();
-    let pos = app.clean_pos();
-    let cur = pos.sync(&keys);
     let count = format!(" {}/{} ", cur.map(|c| c + 1).unwrap_or(0), keys.len());
+    let mut view = TableState::default().with_selected(cur.map(|c| c - offset));
     let table = Table::new(
         rows,
         [
@@ -884,7 +926,7 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     )
     .row_highlight_style(highlight())
     .highlight_symbol(theme::sel_symbol());
-    f.render_stateful_widget(table, list_a, &mut pos.state);
+    f.render_stateful_widget(table, list_a, &mut view);
     if empty {
         let msg = if !app.scanner.is_done() {
             "(scanning...)"

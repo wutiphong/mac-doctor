@@ -85,6 +85,41 @@ pub fn output_all(argv: &[String]) -> (bool, String) {
     }
 }
 
+/// A panic on a background thread (sampler, scanner, rayon job): shown in the TUI instead of
+/// tearing the terminal down while the main loop keeps running.
+pub static BG_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Clears a "busy" flag when dropped, so a panicking worker can't leave it stuck at true.
+pub struct ClearOnDrop(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Start time + executable of a pid (any user's process), used to make sure a pid still
+/// names the process the user confirmed (pids are reused).
+pub fn proc_ident(pid: u32) -> Option<String> {
+    let out = output(&["/bin/ps", "-o", "lstart=,comm=", "-p", &pid.to_string()])?;
+    let s = out.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Replace control characters (ESC, CR, OSC/CSI introducers...) with visible escapes before
+/// printing untrusted text (file names, labels) to the real terminal.
+pub fn printable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.push_str(&c.escape_default().to_string());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -295,6 +330,8 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("/a/b"), "/a/b");
+        assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
+        assert_eq!(printable("ไทย ok"), "ไทย ok");
         assert_eq!(shell_quote("it's $x"), "'it'\\''s $x'");
         let c = Cmd::new("x", &["launchctl", "disable", "system/a b"], true);
         assert_eq!(c.display(), "sudo launchctl disable 'system/a b'");

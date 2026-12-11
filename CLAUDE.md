@@ -31,6 +31,12 @@ so a fake HOME never sends files to the real user's Trash.
 - **Never delete real files while testing.** Tests use `tempfile` fake homes and
   `TrashMode::RenameOnly`. Ask the user before anything touches their real home folder.
 - Commands are argv vectors (`util::Cmd`), not shell strings. `Cmd::sh` only for fixed literals.
+- sudo runs `/usr/bin/sudo` with the program from /usr/bin, /bin, /usr/sbin, /sbin only
+  (`util::which_system`), never via the user's PATH. Commands run with HOME as cwd.
+- Managed-software checks go through `managed::is_managed_path` / `is_managed_process` at every
+  trash/kill entry point (Plan::build, trash_paths, Browse, kill_refusal), not only in one view.
+- Sorting items whose size/level atomics change in the background: `sort_by_cached_key` only
+  (a key that changes mid-sort makes Rust's sort panic). Never hold the metrics lock while sleeping.
 
 ## Architecture (src/)
 - `main.rs` - args (clap), event loop, `run_in_terminal` (suspend TUI for commands/sudo).

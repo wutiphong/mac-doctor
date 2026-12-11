@@ -687,6 +687,7 @@ impl Checks {
         let list = self.list.clone();
         let running = self.running.clone();
         std::thread::spawn(move || {
+            let _done = crate::util::ClearOnDrop(running); // also if a check panics
             // wait for the first real sample
             for _ in 0..40 {
                 if metrics.lock().unwrap().samples > 0 {
@@ -697,7 +698,6 @@ impl Checks {
             let m = metrics.lock().unwrap().clone();
             let r = run_checks(ctx, &m, uid);
             *list.lock().unwrap() = r;
-            running.store(false, Ordering::SeqCst);
         });
     }
 }
