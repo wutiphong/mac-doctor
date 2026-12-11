@@ -97,7 +97,9 @@ so a fake HOME never sends files to the real user's Trash.
 - `dupes.rs` - Cleaner > Duplicates (only on `r`): files 1 MB+ in Downloads/Documents/Desktop/
   Movies/Music/Pictures (no hidden, .app, *library bundles, ~/Music/Music, symlinks; one path per
   inode; iCloud dataless files skipped so nothing downloads). Size -> first+last 64 KB -> 128-bit
-  content hash. Kept copy (oldest) is CAREFUL so `Plan` never empties a group; `K` keeps another;
+  content hash. Kept copy (not accidental, then oldest) is CAREFUL so `Plan` never empties a
+  group; other copies SAFE only if `accidental()` (Downloads/Desktop, `x copy`, `x (1)`, `x 2`),
+  else REVIEW (game/app data keeps identical files on purpose); `K` keeps another;
   `ask_clean` re-checks the kept copy exists with the same size.
 - Browse `v`: squarified treemap (`ui::squarify`, cells counted 2 units tall).
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
