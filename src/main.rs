@@ -1,6 +1,7 @@
 mod app;
 mod btm;
 mod cleaner;
+mod dupes;
 mod events;
 mod ext;
 mod maint;

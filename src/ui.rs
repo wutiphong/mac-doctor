@@ -152,7 +152,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             T_DASH => " 1-6 tabs  r recheck  t theme  T empty Trash  ? help  q quit",
             T_NET => " r re-check  n speed test  x quit process  K force kill  o reveal  ? help",
             T_CLEAN if app.cv.sub == BROWSE => {
-                " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  [ ] view  f filter  s sort  o Finder  T empty Trash  ? help"
+                " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  v treemap  [ ] view  s sort  o Finder  ? help"
+            }
+            T_CLEAN if app.cv.sub == DUPES => {
+                " r scan  Space select  a all extra copies  K keep this copy  d clean  o Finder  <-/-> view  ? help"
             }
             T_CLEAN if app.cv.sub == crate::app::APPS => {
                 " Enter uninstall  L leftovers of removed apps  Space select  d clean  <-/-> view  s sort  o Finder  ? help"
@@ -898,6 +901,118 @@ fn draw_dash(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
 
 // ------------------------------------------------------------------ cleaner
 
+/// Squarified treemap of `vals` (sizes, largest first) in a w x h box; returns (x, y, w, h).
+fn squarify(vals: &[f64], w: f64, h: f64) -> Vec<(f64, f64, f64, f64)> {
+    let total: f64 = vals.iter().sum();
+    if total <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return vec![];
+    }
+    let scale = w * h / total;
+    let a: Vec<f64> = vals.iter().map(|v| v * scale).collect();
+    let worst = |row: &[f64], side: f64| -> f64 {
+        let s: f64 = row.iter().sum();
+        let (mx, mn) = row
+            .iter()
+            .fold((0f64, f64::MAX), |(mx, mn), v| (mx.max(*v), mn.min(*v)));
+        if mn <= 0.0 || s <= 0.0 {
+            return f64::MAX;
+        }
+        (side * side * mx / (s * s)).max(s * s / (side * side * mn))
+    };
+    let (mut x, mut y, mut w, mut h) = (0.0, 0.0, w, h);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < a.len() {
+        let side = w.min(h);
+        let mut j = i + 1;
+        while j < a.len() && worst(&a[i..=j], side) <= worst(&a[i..j], side) {
+            j += 1;
+        }
+        let row = &a[i..j];
+        let s: f64 = row.iter().sum();
+        if w >= h {
+            let cw = s / h;
+            let mut yy = y;
+            for v in row {
+                let hh = v / cw;
+                out.push((x, yy, cw, hh));
+                yy += hh;
+            }
+            x += cw;
+            w -= cw;
+        } else {
+            let rh = s / w;
+            let mut xx = x;
+            for v in row {
+                let ww = v / rh;
+                out.push((xx, y, ww, rh));
+                xx += ww;
+            }
+            y += rh;
+            h -= rh;
+        }
+        i = j;
+    }
+    out
+}
+
+/// Browse folder as a treemap: one coloured box per entry, the cursor's entry highlighted.
+fn draw_treemap(
+    f: &mut Frame,
+    area: Rect,
+    vis: &[std::sync::Arc<crate::cleaner::Item>],
+    cur: Option<usize>,
+) {
+    let p = theme::p();
+    // largest first; tiny entries would not get a cell anyway
+    let mut idx: Vec<(usize, u64)> = vis
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (i, it.kb().unwrap_or(0)))
+        .filter(|(_, kb)| *kb > 0)
+        .collect();
+    idx.sort_by_key(|(_, kb)| std::cmp::Reverse(*kb));
+    idx.truncate(80);
+    if idx.is_empty() || area.width < 4 || area.height < 2 {
+        f.render_widget(
+            Paragraph::new("(sizes still measuring...)").style(theme::muted()),
+            area,
+        );
+        return;
+    }
+    // a cell is about twice as tall as wide: lay out in square units
+    let vals: Vec<f64> = idx.iter().map(|(_, kb)| *kb as f64).collect();
+    let rects = squarify(&vals, area.width as f64, area.height as f64 * 2.0);
+    let colors = [p.accent, p.accent2, p.ok, p.warn, p.err];
+    for (n, ((i, kb), (x, y, w, h))) in idx.iter().zip(rects).enumerate() {
+        let x0 = area.x + x.round() as u16;
+        let x1 = area.x + (x + w).round() as u16;
+        let y0 = area.y + (y / 2.0).round() as u16;
+        let y1 = area.y + ((y + h) / 2.0).round() as u16;
+        let r = Rect {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0).min(area.right().saturating_sub(x0)),
+            height: y1.saturating_sub(y0).min(area.bottom().saturating_sub(y0)),
+        };
+        if r.width == 0 || r.height == 0 {
+            continue;
+        }
+        let here = cur == Some(*i);
+        let style = if here {
+            theme::highlight().bold()
+        } else {
+            Style::new().bg(colors[n % colors.len()]).fg(p.on_fill)
+        };
+        let it = &vis[*i];
+        let mut lines = vec![Line::from(it.label.clone())];
+        if r.height > 1 {
+            lines.push(Line::from(hsize_kb(Some(*kb))));
+        }
+        f.render_widget(Paragraph::new(lines).style(style), r);
+    }
+}
+
 fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     let [subs_a, list_a, det_a] = Layout::vertical([
         Constraint::Length(1),
@@ -954,6 +1069,13 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
         match &b.title {
             Some(t) => format!(" {}  ({}) ", t, hsize_kb(Some(tot))),
             None => format!(" {}  ({}) ", app.ctx.tilde(&b.path), hsize_kb(Some(tot))),
+        }
+    } else if app.cv.sub == DUPES {
+        let d = app.cv.dup.lock().unwrap();
+        if d.started {
+            format!(" Duplicates: {} ", d.status)
+        } else {
+            " Duplicates ".to_string()
         }
     } else {
         format!(" {} ", SUBS[app.cv.sub])
@@ -1035,14 +1157,37 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
     .header(Row::new(vec!["", "LEVEL", "      SIZE", "ITEM", ""]).style(theme::header()))
     .block(
         panel()
-            .title(title)
+            .title(title.clone())
             .title_bottom(Line::from(count).alignment(Alignment::Right)),
     )
     .row_highlight_style(highlight())
     .highlight_symbol(theme::sel_symbol());
-    f.render_stateful_widget(table, list_a, &mut view);
+    if browse && !listed && app.cv.treemap {
+        let block = panel().title(title).title_bottom(
+            Line::from(" v list ")
+                .alignment(Alignment::Right)
+                .style(theme::muted()),
+        );
+        let inner = block.inner(list_a);
+        f.render_widget(Clear, list_a);
+        f.render_widget(block, list_a);
+        draw_treemap(f, inner, &vis, cur);
+    } else {
+        f.render_stateful_widget(table, list_a, &mut view);
+    }
     if empty {
-        let msg = if !app.scanner.is_done() {
+        let msg = if app.cv.sub == DUPES {
+            let d = app.cv.dup.lock().unwrap();
+            if app.cv.dup_busy.load(std::sync::atomic::Ordering::Relaxed) {
+                "(comparing files...)"
+            } else if !d.started {
+                "(press r to look for identical files of 1 MB+ in Downloads, Documents, Desktop, Movies, Music, Pictures)"
+            } else if d.groups.is_empty() {
+                "(no duplicate files of 1 MB+ found)"
+            } else {
+                "(nothing here - try f to change the filter)"
+            }
+        } else if !app.scanner.is_done() {
             "(scanning...)"
         } else {
             "(nothing here - try f to change the filter)"
@@ -2028,5 +2173,26 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
             })
             .unwrap_or_default();
         f.render_widget(Paragraph::new(det), det_a);
+    }
+}
+
+#[cfg(test)]
+mod treemap_tests {
+    use super::squarify;
+
+    #[test]
+    fn squarify_tiles_the_box() {
+        let vals = [50.0, 25.0, 12.0, 8.0, 5.0];
+        let r = squarify(&vals, 40.0, 20.0);
+        assert_eq!(r.len(), vals.len());
+        let area: f64 = r.iter().map(|(_, _, w, h)| w * h).sum();
+        assert!((area - 800.0).abs() < 1e-6, "area {}", area);
+        for (x, y, w, h) in &r {
+            assert!(*x >= -1e-9 && *y >= -1e-9 && x + w <= 40.0 + 1e-6 && y + h <= 20.0 + 1e-6);
+        }
+        // proportional: the first box holds half the area
+        assert!((r[0].2 * r[0].3 - 400.0).abs() < 1e-6);
+        assert!(squarify(&[], 10.0, 10.0).is_empty());
+        assert!(squarify(&[0.0], 10.0, 10.0).is_empty());
     }
 }

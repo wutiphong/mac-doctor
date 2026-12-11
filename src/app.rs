@@ -10,6 +10,7 @@ use ratatui::widgets::TableState;
 use crate::Args;
 use crate::btm::{self, BtmItem};
 use crate::cleaner::{self, Eff, Item, Level, Plan, Scanner};
+use crate::dupes;
 use crate::ext::{self, ExtItem};
 use crate::maint::{self, Checks, Fix, Task};
 use crate::managed;
@@ -37,16 +38,18 @@ pub const T_START: usize = 3;
 pub const T_MAINT: usize = 4;
 pub const T_NET: usize = 5;
 
-pub const SUBS: [&str; 6] = [
+pub const SUBS: [&str; 7] = [
     "Candidates",
     "Projects",
     "Large files",
     "Downloads",
     "Apps",
+    "Duplicates",
     "Browse",
 ];
 pub const APPS: usize = 4;
-pub const BROWSE: usize = 5;
+pub const DUPES: usize = 5;
+pub const BROWSE: usize = 6;
 pub const FILTERS: [Option<Level>; 4] = [
     None,
     Some(Level::Safe),
@@ -178,7 +181,11 @@ impl Drop for BrowseLevel {
 
 pub struct CleanerView {
     pub sub: usize,
-    pub pos: [Pos; 5],
+    pub pos: [Pos; 6],
+    pub dup: Arc<Mutex<dupes::State>>,
+    pub dup_busy: Arc<AtomicBool>,
+    /// Browse: draw the folder as a treemap instead of a list
+    pub treemap: bool,
     pub stack: Vec<BrowseLevel>,
     pub prev_sub: Option<usize>,
     pub filter: usize,
@@ -378,6 +385,9 @@ impl App {
                 prev_sub: None,
                 filter: 0,
                 sort: 0,
+                dup: Default::default(),
+                dup_busy: Default::default(),
+                treemap: false,
             },
             pv: ProcView {
                 sort: ProcSort::Cpu,
@@ -521,6 +531,20 @@ impl App {
     // ------------------------------------------------------------ cleaner data
 
     pub fn clean_visible(&self) -> Vec<Arc<Item>> {
+        if self.cv.sub == DUPES {
+            // group order (most wasted first), kept copy first in each group: no sorting
+            let lvl = FILTERS[self.cv.filter];
+            return self
+                .cv
+                .dup
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .filter(|it| !it.gone() && lvl.is_none_or(|l| it.level() == l))
+                .cloned()
+                .collect();
+        }
         let (items, minkb): (Vec<Arc<Item>>, u64) = if self.cv.sub == BROWSE {
             (
                 self.cv
@@ -567,6 +591,7 @@ impl App {
         for b in &self.cv.stack {
             v.extend(b.items.iter().cloned());
         }
+        v.extend(self.cv.dup.lock().unwrap().items.iter().cloned());
         v
     }
 
@@ -973,6 +998,29 @@ impl App {
                     self.deferred = Some(Action::Uninstall(it.path.clone()));
                 }
             }
+            KeyCode::Char('r') if self.cv.sub == DUPES => {
+                if self.cv.dup_busy.load(Ordering::Relaxed) {
+                    self.flash("Already looking for duplicates...");
+                } else {
+                    dupes::scan(self.ctx, self.cv.dup.clone(), self.cv.dup_busy.clone());
+                    self.flash(format!(
+                        "Looking for identical files of 1 MB+ in ~/{}...",
+                        dupes::ROOTS.join(", ~/")
+                    ));
+                }
+            }
+            KeyCode::Char('K') if self.cv.sub == DUPES => {
+                let kept = cur.filter(|it| self.cv.dup.lock().unwrap().keep(&it.path));
+                if let Some(it) = kept {
+                    self.flash(format!(
+                        "Keeping {} in its group.",
+                        self.ctx.tilde(&it.path)
+                    ));
+                }
+            }
+            KeyCode::Char('v') if self.cv.sub == BROWSE => {
+                self.cv.treemap = !self.cv.treemap;
+            }
             KeyCode::Char('L') if self.cv.sub == APPS => {
                 self.busy = Some("Looking for leftovers of removed apps...".into());
                 self.deferred = Some(Action::Orphans);
@@ -1070,6 +1118,32 @@ impl App {
             targets.extend(cur);
         }
         if targets.is_empty() {
+            return;
+        }
+        // duplicates: only while the group's kept copy is still there, unchanged in size
+        let mut dup_skipped = Vec::new();
+        {
+            let d = self.cv.dup.lock().unwrap();
+            targets.retain(|t| {
+                let Some(g) = d.group_of_path(&t.path) else {
+                    return true;
+                };
+                let ok = d.kept(g).is_some_and(|k| {
+                    k.path != t.path
+                        && std::fs::symlink_metadata(&k.path)
+                            .is_ok_and(|m| m.is_file() && m.len() == d.groups[g].size)
+                });
+                if !ok {
+                    dup_skipped.push(self.ctx.tilde(&t.path));
+                }
+                ok
+            });
+        }
+        if !dup_skipped.is_empty() && targets.is_empty() {
+            self.flash(format!(
+                "Not removed - the copy kept in their group changed or is gone (press r to scan again): {}",
+                dup_skipped.join(", ")
+            ));
             return;
         }
         let plan = Plan::build(self.ctx, targets);
@@ -1824,6 +1898,9 @@ impl App {
                 "  Up/Down j/k  move        Space  select        a  select all SAFE in view",
                 "  Enter  open folder   Esc/Bksp  back   (in Browse: Right open, Left back)   n  clear",
                 "  Apps: Enter  uninstall (app + its files)   L  leftovers of removed apps",
+                "  Duplicates: r  scan (reads files 1 MB+ in Downloads, Documents, Desktop, Movies, Music, Pictures)",
+                "    a  select every extra copy   K  keep this copy instead (one per group is always kept)",
+                "  Browse: v  treemap / list",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
                 "  o  reveal in Finder   f  filter level   s  sort   r  re-measure   e  export script",
                 "",

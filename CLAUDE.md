@@ -94,6 +94,12 @@ so a fake HOME never sends files to the real user's Trash.
   (HOMEBREW_NO_AUTO_UPDATE) + `mas outdated` if installed; Enter = `brew upgrade [--cask] x` /
   `mas upgrade id` in the run view, then re-check. Sparkle feeds (SUFeedURL, https only, curl
   10 s) only after `s` + confirm listing the hosts, or `--check-updates`; beta channels skipped.
+- `dupes.rs` - Cleaner > Duplicates (only on `r`): files 1 MB+ in Downloads/Documents/Desktop/
+  Movies/Music/Pictures (no hidden, .app, *library bundles, ~/Music/Music, symlinks; one path per
+  inode; iCloud dataless files skipped so nothing downloads). Size -> first+last 64 KB -> 128-bit
+  content hash. Kept copy (oldest) is CAREFUL so `Plan` never empties a group; `K` keeps another;
+  `ask_clean` re-checks the kept copy exists with the same size.
+- Browse `v`: squarified treemap (`ui::squarify`, cells counted 2 units tall).
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 
