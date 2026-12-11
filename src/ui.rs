@@ -155,7 +155,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 " Space select  a all SAFE  d clean  ->/Enter open  <-/Esc back  v treemap  [ ] view  s sort  o Finder  ? help"
             }
             T_CLEAN if app.cv.sub == DUPES => {
-                " r scan  Space select  a all extra copies  K keep this copy  d clean  o Finder  <-/-> view  ? help"
+                " r re-scan  Esc stop  Space select  a all extra copies  K keep this copy  d clean  o Finder  <-/-> view  ? help"
             }
             T_CLEAN if app.cv.sub == crate::app::APPS => {
                 " Enter uninstall  L leftovers of removed apps  Space select  d clean  <-/-> view  s sort  o Finder  ? help"
@@ -1179,9 +1179,11 @@ fn draw_clean(f: &mut Frame, app: &mut App, area: Rect) {
         let msg = if app.cv.sub == DUPES {
             let d = app.cv.dup.lock().unwrap();
             if app.cv.dup_busy.load(std::sync::atomic::Ordering::Relaxed) {
-                "(comparing files...)"
-            } else if !d.started {
-                "(press r to look for identical files of 1 MB+ in Downloads, Documents, Desktop, Movies, Music, Pictures)"
+                "(comparing files... Esc stops)"
+            } else if !d.done && app.cv.dup_user_stop {
+                "(stopped - r to look for duplicates)"
+            } else if !d.done {
+                "(looking for identical files of 1 MB+ in Downloads, Documents, Desktop, Movies, Music, Pictures in a moment - Esc stops)"
             } else if d.groups.is_empty() {
                 "(no duplicate files of 1 MB+ found)"
             } else {

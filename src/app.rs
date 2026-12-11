@@ -184,6 +184,11 @@ pub struct CleanerView {
     pub pos: [Pos; 6],
     pub dup: Arc<Mutex<dupes::State>>,
     pub dup_busy: Arc<AtomicBool>,
+    pub dup_cancel: Arc<AtomicBool>,
+    /// when the Duplicates view was opened (scan starts after a second there)
+    pub dup_enter: Option<Instant>,
+    /// stopped with Esc: don't start again until `r` or the view is reopened
+    pub dup_user_stop: bool,
     /// Browse: draw the folder as a treemap instead of a list
     pub treemap: bool,
     pub stack: Vec<BrowseLevel>,
@@ -387,6 +392,9 @@ impl App {
                 sort: 0,
                 dup: Default::default(),
                 dup_busy: Default::default(),
+                dup_cancel: Default::default(),
+                dup_enter: None,
+                dup_user_stop: false,
                 treemap: false,
             },
             pv: ProcView {
@@ -1000,14 +1008,16 @@ impl App {
             }
             KeyCode::Char('r') if self.cv.sub == DUPES => {
                 if self.cv.dup_busy.load(Ordering::Relaxed) {
-                    self.flash("Already looking for duplicates...");
+                    self.flash("Already looking for duplicates... (Esc stops)");
                 } else {
-                    dupes::scan(self.ctx, self.cv.dup.clone(), self.cv.dup_busy.clone());
-                    self.flash(format!(
-                        "Looking for identical files of 1 MB+ in ~/{}...",
-                        dupes::ROOTS.join(", ~/")
-                    ));
+                    self.cv.dup_user_stop = false;
+                    self.start_dupes();
                 }
+            }
+            KeyCode::Esc if self.cv.sub == DUPES && self.cv.dup_busy.load(Ordering::Relaxed) => {
+                self.cv.dup_cancel.store(true, Ordering::SeqCst);
+                self.cv.dup_user_stop = true;
+                self.flash("Stopped looking for duplicates. r starts again.");
             }
             KeyCode::Char('K') if self.cv.sub == DUPES => {
                 let kept = cur.filter(|it| self.cv.dup.lock().unwrap().keep(&it.path));
@@ -1898,7 +1908,8 @@ impl App {
                 "  Up/Down j/k  move        Space  select        a  select all SAFE in view",
                 "  Enter  open folder   Esc/Bksp  back   (in Browse: Right open, Left back)   n  clear",
                 "  Apps: Enter  uninstall (app + its files)   L  leftovers of removed apps",
-                "  Duplicates: r  scan (reads files 1 MB+ in Downloads, Documents, Desktop, Movies, Music, Pictures)",
+                "  Duplicates: starts after a second in the view and reads files 1 MB+ in Downloads, Documents,",
+                "    Desktop, Movies, Music, Pictures. Esc or leaving the view stops it; r scans again.",
                 "    a  select every extra copy   K  keep this copy instead (one per group is always kept)",
                 "  Browse: v  treemap / list",
                 "  d  clean selected (moves to Trash, confirm first)   b  browse home",
@@ -2173,8 +2184,37 @@ impl App {
         });
     }
 
+    fn start_dupes(&mut self) {
+        dupes::scan(
+            self.ctx,
+            self.cv.dup.clone(),
+            self.cv.dup_busy.clone(),
+            self.cv.dup_cancel.clone(),
+        );
+    }
+
+    /// Duplicates: start after a second in the view (paging past it with [ ] doesn't read
+    /// any file), stop when the view is left.
+    fn tick_dupes(&mut self) {
+        let busy = self.cv.dup_busy.load(Ordering::Relaxed);
+        if self.tab == T_CLEAN && self.cv.sub == DUPES {
+            let since = *self.cv.dup_enter.get_or_insert_with(Instant::now);
+            let done = self.cv.dup.lock().unwrap().done;
+            if !done && !busy && !self.cv.dup_user_stop && since.elapsed().as_millis() >= 1000 {
+                self.start_dupes();
+            }
+        } else {
+            self.cv.dup_enter = None;
+            self.cv.dup_user_stop = false;
+            if busy {
+                self.cv.dup_cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Called every loop turn: finishes an in-app run once its commands are done.
     pub fn tick(&mut self) {
+        self.tick_dupes();
         let finished = match &mut self.modal {
             Modal::Run(rv) if rv.then.is_some() && rv.job.is_done() => {
                 let st = rv.job.lock();

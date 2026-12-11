@@ -1,6 +1,7 @@
 //! Cleaner > Duplicates: identical files in the user's document folders.
 //!
-//! Only on request (`r`): it reads every candidate file. Same size -> same first and last
+//! Starts after the view has been open for a second (not while paging past it), stops when
+//! the view is left or on Esc: it reads every candidate file. Same size -> same first and last
 //! 64 KB -> same 128-bit hash of the whole content. Hard links (one inode) are not
 //! duplicates; iCloud files that are not downloaded (dataless) are skipped, as reading them
 //! would download them. Each group keeps one copy (the oldest) as CAREFUL, which `Plan`
@@ -115,11 +116,19 @@ fn skip_dir(home: &Path, p: &Path) -> bool {
 }
 
 /// Regular, local, big-enough files under `roots` (no symlinks, one path per inode).
-pub fn list_files(home: &Path, roots: &[PathBuf], min: u64) -> Vec<(PathBuf, fs::Metadata)> {
+pub fn list_files(
+    home: &Path,
+    roots: &[PathBuf],
+    min: u64,
+    cancel: &AtomicBool,
+) -> Vec<(PathBuf, fs::Metadata)> {
     let mut out = Vec::new();
     let mut inodes = HashSet::new();
     let mut stack: Vec<PathBuf> = roots.to_vec();
     while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return out;
+        }
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.filter_map(Result::ok) {
             let p = e.path();
@@ -254,6 +263,9 @@ pub fn find_groups(
     let mut groups: Vec<Group> = cands
         .into_par_iter()
         .flat_map_iter(|(size, v)| {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             let mut by_edge: HashMap<u64, Vec<(PathBuf, fs::Metadata)>> = HashMap::new();
             for f in v {
                 if let Some(h) = edges(&f.0, size) {
@@ -357,31 +369,50 @@ pub fn items(ctx: &Ctx, groups: &[Group]) -> (Vec<Arc<Item>>, Vec<usize>) {
     (items, gof)
 }
 
-/// Scan in the background; no-op while one is running.
-pub fn scan(ctx: &'static Ctx, state: Arc<Mutex<State>>, busy: Arc<AtomicBool>) {
+/// Scan in the background; no-op while one is running. Setting `cancel` stops it and
+/// keeps the previous results (if any).
+pub fn scan(
+    ctx: &'static Ctx,
+    state: Arc<Mutex<State>>,
+    busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+) {
     if busy.swap(true, Ordering::SeqCst) {
         return;
     }
-    {
+    cancel.store(false, Ordering::SeqCst);
+    let before = {
         let mut s = state.lock().unwrap();
         s.started = true;
-        s.done = false;
-        s.status = "Listing files...".into();
-    }
+        std::mem::replace(&mut s.status, "Listing files...".into())
+    };
     std::thread::spawn(move || {
         let _done = util::ClearOnDrop(busy);
+        let stopped = |state: &Mutex<State>| {
+            let mut s = state.lock().unwrap();
+            s.status = if s.done {
+                format!("{} (re-scan stopped)", before)
+            } else {
+                "stopped".into()
+            };
+        };
         let home = PathBuf::from(&ctx.home);
         let roots: Vec<PathBuf> = ROOTS.iter().map(|r| home.join(r)).collect();
-        let files = list_files(&home, &roots, MIN_BYTES);
+        let files = list_files(&home, &roots, MIN_BYTES, &cancel);
+        if cancel.load(Ordering::SeqCst) {
+            return stopped(&state);
+        }
         let n = files.len();
         state.lock().unwrap().status = format!("{} files of 1 MB+, comparing...", n);
-        let cancel = AtomicBool::new(false);
         let st = state.clone();
         let groups = find_groups(files, &home, &cancel, &move |msg| {
             if let Ok(mut s) = st.try_lock() {
                 s.status = msg;
             }
         });
+        if cancel.load(Ordering::SeqCst) {
+            return stopped(&state);
+        }
         let (items, gof) = items(ctx, &groups);
         let wasted: u64 = groups.iter().map(|g| g.wasted()).sum();
         let mut s = state.lock().unwrap();
@@ -432,7 +463,7 @@ mod tests {
             .unwrap();
 
         let roots: Vec<PathBuf> = ROOTS.iter().map(|r| home.join(r)).collect();
-        let files = list_files(home, &roots, 100_000);
+        let files = list_files(home, &roots, 100_000, &AtomicBool::new(false));
         let names: Vec<String> = files
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -458,6 +489,11 @@ mod tests {
         assert!(g[0].paths.iter().any(|p| p.ends_with("a copy.bin")));
         assert!(!g[0].paths.iter().any(|p| p.ends_with("b.bin")));
         assert_eq!(g[0].wasted(), big.len() as u64);
+        // cancelled: nothing listed, nothing grouped
+        let stop = AtomicBool::new(true);
+        assert!(list_files(home, &roots, 100_000, &stop).is_empty());
+        let files = list_files(home, &roots, 100_000, &AtomicBool::new(false));
+        assert!(find_groups(files, home, &stop, &|_| {}).is_empty());
     }
 
     #[test]
