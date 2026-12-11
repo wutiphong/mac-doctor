@@ -13,6 +13,7 @@ mod startup;
 mod theme;
 mod ui;
 mod uninstall;
+mod updates;
 mod util;
 
 use std::io::{IsTerminal, Write};
@@ -50,6 +51,9 @@ pub struct Args {
     /// Seconds between samples of CPU, memory, network and processes (0.5-10)
     #[arg(long, default_value_t = metrics::DEFAULT_INTERVAL, value_parser = parse_interval)]
     pub interval: f64,
+    /// Also check apps' own update feeds (Sparkle) online when Maintenance > Updates opens
+    #[arg(long)]
+    pub check_updates: bool,
     /// Colour theme (default: the last one picked with `t`, else dark)
     #[arg(long, value_enum)]
     pub theme: Option<theme::Theme>,

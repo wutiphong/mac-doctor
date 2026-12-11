@@ -9,6 +9,7 @@ cargo build --release
 ./target/release/mac-doctor                 # TUI
 ./target/release/mac-doctor --quick         # skip large-file + app scans
 ./target/release/mac-doctor --report        # one-shot text report, no TUI (read-only)
+./target/release/mac-doctor --check-updates # also check Sparkle app feeds online (Maintenance > Updates)
 cargo test                                  # unit + safety regression tests (fake HOME in tempdirs)
 cargo clippy --release                      # keep at 0 warnings
 ```
@@ -89,6 +90,10 @@ so a fake HOME never sends files to the real user's Trash.
   go through `App::ask_kill`), Wi-Fi from `system_profiler SPAirPortDataType -xml` *after* the
   pings (it makes the card scan, which stalls traffic). `n` runs `networkQuality` in the run view.
   A terminal without Local Network permission can't ping the router (tmux tests hit this).
+- `updates.rs` - Maintenance > Updates: `brew outdated --formula|--cask --verbose --greedy`
+  (HOMEBREW_NO_AUTO_UPDATE) + `mas outdated` if installed; Enter = `brew upgrade [--cask] x` /
+  `mas upgrade id` in the run view, then re-check. Sparkle feeds (SUFeedURL, https only, curl
+  10 s) only after `s` + confirm listing the hosts, or `--check-updates`; beta channels skipped.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 

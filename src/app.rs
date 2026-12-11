@@ -19,6 +19,7 @@ use crate::runner;
 use crate::safety::{self, Ctx};
 use crate::startup::{self, Scope, StartupItem};
 use crate::uninstall;
+use crate::updates;
 use crate::util::{self, Cmd, hsize_kb};
 
 pub const TABS: [&str; 6] = [
@@ -229,11 +230,17 @@ pub struct StartupView {
     pub show_apple: bool,
 }
 
+pub const MAINT_SUBS: [&str; 3] = ["Health checks", "Tasks", "Updates"];
+pub const M_UPDATES: usize = 2;
+
 pub struct MaintView {
     pub sub: usize,
     pub pos_h: Pos,
     pub pos_t: Pos,
     pub tasks: Vec<Task>,
+    pub upd: Arc<Mutex<updates::State>>,
+    pub upd_busy: Arc<AtomicBool>,
+    pub pos_u: Pos,
 }
 
 #[derive(Clone)]
@@ -242,6 +249,8 @@ pub enum Then {
     RescanStartup,
     Recheck,
     Remeasure(Vec<Arc<Item>>),
+    /// after an upgrade: list what is still outdated
+    Updates,
 }
 
 pub enum Action {
@@ -264,6 +273,8 @@ pub enum Action {
     /// Not confirmed actions: slow lookups run after a "Working..." frame.
     Uninstall(String),
     Orphans,
+    /// confirmed opt-in: fetch these apps' Sparkle feeds
+    CheckSparkle(Vec<(String, String, String, String)>),
 }
 
 /// Where approved commands run. sudo commands always go to the terminal, whatever this says.
@@ -397,6 +408,9 @@ impl App {
                 sub: 0,
                 pos_h: Pos::default(),
                 pos_t: Pos::default(),
+                upd: Default::default(),
+                upd_busy: Default::default(),
+                pos_u: Pos::default(),
                 tasks: maint::tasks(),
             },
             checks,
@@ -1545,10 +1559,133 @@ impl App {
         }
     }
 
+    /// brew / mas again (local), and the Sparkle feeds again if they were checked before.
+    fn check_updates(&mut self) {
+        updates::check_local(self.mv.upd.clone(), self.mv.upd_busy.clone());
+        if self.mv.upd.lock().unwrap().sparkle_done {
+            let apps = updates::sparkle_apps(self.ctx);
+            updates::check_sparkle(self.mv.upd.clone(), apps);
+        }
+    }
+
+    fn key_updates(&mut self, k: KeyEvent) {
+        let items = self.mv.upd.lock().unwrap().items.clone();
+        let keys: Vec<String> = items.iter().map(|u| u.key()).collect();
+        let cur_idx = self.mv.pos_u.sync_for_key(&keys);
+        let cur = cur_idx.map(|i| items[i].clone());
+        if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
+            self.mv.pos_u.set(n, &keys);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('r') => {
+                self.check_updates();
+                self.flash("Checking for updates...");
+            }
+            KeyCode::Char('s') => {
+                let apps = updates::sparkle_apps(self.ctx);
+                if apps.is_empty() {
+                    self.flash("No app in /Applications declares a Sparkle feed (SUFeedURL).");
+                    return;
+                }
+                let mut hosts: Vec<&str> = apps.iter().map(|a| updates::host(&a.3)).collect();
+                hosts.sort();
+                hosts.dedup();
+                let mut lines = vec![
+                    format!(
+                        "Download the update feeds of {} app(s) to compare versions.",
+                        apps.len()
+                    ),
+                    "Nothing is installed. This contacts each developer's server:".into(),
+                ];
+                lines.extend(hosts.iter().take(12).map(|h| format!("   {}", h)));
+                if hosts.len() > 12 {
+                    lines.push(format!("   ... and {} more", hosts.len() - 12));
+                }
+                self.confirm("Check app feeds online?", lines, Action::CheckSparkle(apps));
+            }
+            KeyCode::Char('o') => {
+                if let Some(updates::Source::Sparkle(path)) = cur.map(|u| u.source) {
+                    let _ = std::process::Command::new("open")
+                        .arg(&path)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let Some(u) = cur else { return };
+                let Some(cmd) = u.cmd() else {
+                    self.flash(if u.pinned {
+                        format!(
+                            "{} is pinned in Homebrew: `brew unpin {}` first.",
+                            u.name, u.name
+                        )
+                    } else {
+                        format!(
+                            "{} updates itself: open it (o) and use its Check for Updates.",
+                            u.name
+                        )
+                    });
+                    return;
+                };
+                if !cmd.available() {
+                    self.flash(format!("`{}` is not installed.", cmd.argv[0]));
+                    return;
+                }
+                let lines = vec![
+                    format!(
+                        "{}: {} -> {} ({})",
+                        u.name,
+                        u.installed,
+                        u.latest,
+                        u.source.as_str()
+                    ),
+                    String::new(),
+                    "Command (output shown here):".into(),
+                    format!("   $ {}", cmd.display()),
+                    String::new(),
+                    "Quit the app first if it is running.".into(),
+                ];
+                self.confirm(
+                    format!("Update {}?", u.name),
+                    lines,
+                    Action::Run {
+                        cmds: vec![cmd],
+                        then: Then::Updates,
+                        how: RunIn::View(format!("Update {}", u.name)),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn key_maint(&mut self, k: KeyEvent) {
         match k.code {
             KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Left | KeyCode::Right => {
-                self.mv.sub = 1 - self.mv.sub;
+                let n = MAINT_SUBS.len();
+                self.mv.sub = if matches!(k.code, KeyCode::Char(']') | KeyCode::Right) {
+                    (self.mv.sub + 1) % n
+                } else {
+                    (self.mv.sub + n - 1) % n
+                };
+                if self.mv.sub == M_UPDATES {
+                    let first = {
+                        let s = self.mv.upd.lock().unwrap();
+                        !s.local_done && !s.sparkle_running
+                    };
+                    if first && !self.mv.upd_busy.load(Ordering::Relaxed) {
+                        updates::check_local(self.mv.upd.clone(), self.mv.upd_busy.clone());
+                        if self.args.check_updates {
+                            let apps = updates::sparkle_apps(self.ctx);
+                            updates::check_sparkle(self.mv.upd.clone(), apps);
+                        }
+                    }
+                }
+                return;
+            }
+            _ if self.mv.sub == M_UPDATES => {
+                self.key_updates(k);
                 return;
             }
             KeyCode::Char('r') => {
@@ -1601,7 +1738,7 @@ impl App {
                     }
                 }
             }
-        } else {
+        } else if self.mv.sub == 1 {
             let keys: Vec<String> = self.mv.tasks.iter().map(|t| t.name.to_string()).collect();
             let cur_idx = self.mv.pos_t.sync_for_key(&keys);
             if let Some(n) = nav(k.code, cur_idx.unwrap_or(0), self.page) {
@@ -1722,10 +1859,14 @@ impl App {
             ],
             _ => &[
                 "Maintenance:",
-                "  [ ] or Left/Right  switch Health checks / Tasks",
+                "  [ ] or Left/Right  switch Health checks / Tasks / Updates",
                 "  Enter  apply the suggested fix / run the task (confirm first)",
                 "  r  re-run health checks",
                 "  Tasks show their output in the app; sudo tasks run in the terminal so sudo can ask for your password.",
+                "  Updates: Homebrew (and App Store via `mas`) - checked locally, no network.",
+                "    Enter  update (brew upgrade / mas upgrade, confirm first)   r  re-check",
+                "    s  also check apps' own update feeds (Sparkle) online - asks first, lists the servers",
+                "    --check-updates  do that automatically",
             ],
         };
         lines.extend(tab.iter().map(|s| s.to_string()));
@@ -1905,6 +2046,11 @@ impl App {
                     )
                 });
             }
+            Action::CheckSparkle(apps) => {
+                let n = apps.len();
+                updates::check_sparkle(self.mv.upd.clone(), apps);
+                self.flash(format!("Checking {} app feed(s)...", n));
+            }
             Action::Orphans => {
                 let installed = uninstall::installed_ids(self.ctx);
                 let items = uninstall::orphans(self.ctx, &installed);
@@ -1996,6 +2142,7 @@ impl App {
                     cleaner::measure(&it);
                 }
             }
+            Then::Updates => self.check_updates(),
         }
     }
 }

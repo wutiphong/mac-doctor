@@ -172,7 +172,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             T_START => {
                 " [ ] view  Enter details  Space disable/enable  d remove (own agents)  f filter  o reveal  r rescan  ? help"
             }
-            _ => " [ ] Health/Tasks  Enter fix/run  r recheck  ? help",
+            T_MAINT if app.mv.sub == M_UPDATES => {
+                " [ ] view  Enter update  s check app feeds online  o open app  r re-check  ? help"
+            }
+            _ => " [ ] Health/Tasks/Updates  Enter fix/run  r recheck  ? help",
         };
         (hint.to_string(), theme::bar())
     };
@@ -1784,6 +1787,100 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
 
 // ------------------------------------------------------------------ maintenance
 
+fn draw_updates(f: &mut Frame, app: &mut App, list_a: Rect, det_a: Rect) {
+    use crate::updates::Source;
+    let st = app.mv.upd.lock().unwrap().clone();
+    let busy = app.mv.upd_busy.load(std::sync::atomic::Ordering::Relaxed);
+    let p = theme::p();
+    let keys: Vec<String> = st.items.iter().map(|u| u.key()).collect();
+    let cur = app.mv.pos_u.sync(&keys);
+    let rows: Vec<Row> = st
+        .items
+        .iter()
+        .map(|u| {
+            Row::new(vec![
+                Line::from(u.name.clone()),
+                Line::from(Span::styled(u.installed.clone(), Style::new().fg(p.muted))),
+                Line::from(Span::styled(u.latest.clone(), Style::new().fg(p.ok).bold())),
+                Line::from(u.source.as_str()),
+                Line::from(Span::styled(
+                    if u.pinned { "pinned" } else { "" },
+                    Style::new().fg(p.warn),
+                )),
+            ])
+        })
+        .collect();
+    let mut status = Vec::new();
+    if busy {
+        status.push("checking brew / App Store...".to_string());
+    }
+    if st.sparkle_running {
+        status.push("checking app feeds online...".into());
+    }
+    let title = if !status.is_empty() {
+        format!(" Updates: {} ", status.join(", "))
+    } else if st.local_done {
+        format!(
+            " Updates: {} available{} ",
+            st.items.len(),
+            if st.sparkle_done {
+                ""
+            } else {
+                "   (s: also check apps' own feeds online)"
+            }
+        )
+    } else {
+        " Updates ".to_string()
+    };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(35),
+            Constraint::Length(18),
+            Constraint::Length(18),
+            Constraint::Length(14),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(Row::new(vec!["NAME", "INSTALLED", "LATEST", "FROM", ""]).style(theme::header()))
+    .block(panel().title(title))
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
+    f.render_stateful_widget(table, list_a, &mut app.mv.pos_u.state);
+    if st.items.is_empty() && st.local_done && !busy && !st.sparkle_running {
+        f.render_widget(
+            Paragraph::new("Everything listed by Homebrew is up to date.")
+                .style(Style::new().fg(p.ok)),
+            Rect {
+                x: list_a.x + 4,
+                y: list_a.y + 3,
+                width: list_a.width.saturating_sub(8),
+                height: 1,
+            },
+        );
+    }
+    let mut det: Vec<Line> = match cur.map(|i| &st.items[i]) {
+        Some(u) => vec![Line::from(Span::styled(
+            match (&u.source, u.cmd()) {
+                (_, Some(c)) => format!("Enter: {} (asks first, output shown here)", c.display()),
+                (Source::Sparkle(_), None) => {
+                    "Updates itself: o opens it, then use its Check for Updates.".into()
+                }
+                _ => format!("Pinned: `brew unpin {}` to allow updates.", u.name),
+            },
+            Style::new().fg(p.accent),
+        ))],
+        None => vec![],
+    };
+    for n in &st.notes {
+        det.push(Line::from(Span::styled(
+            n.clone(),
+            Style::new().fg(p.muted),
+        )));
+    }
+    f.render_widget(Paragraph::new(det).wrap(Wrap { trim: true }), det_a);
+}
+
 fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
     let [subs_a, list_a, det_a] = Layout::vertical([
         Constraint::Length(1),
@@ -1796,7 +1893,7 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
         .running
         .load(std::sync::atomic::Ordering::Relaxed);
     let mut spans = Vec::new();
-    for (i, s) in ["Health checks", "Tasks"].iter().enumerate() {
+    for (i, s) in MAINT_SUBS.iter().enumerate() {
         let st = if i == app.mv.sub {
             theme::tab_active()
         } else {
@@ -1814,7 +1911,9 @@ fn draw_maint(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Line::from(spans), subs_a);
     app.page = list_a.height.saturating_sub(3) as usize;
 
-    if app.mv.sub == 0 {
+    if app.mv.sub == M_UPDATES {
+        draw_updates(f, app, list_a, det_a);
+    } else if app.mv.sub == 0 {
         let list = app.checks.list.lock().unwrap().clone();
         let keys: Vec<String> = list.iter().map(|c| c.name.to_string()).collect();
         let cur = app.mv.pos_h.sync(&keys);
