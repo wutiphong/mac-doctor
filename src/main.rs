@@ -1,5 +1,6 @@
 mod app;
 mod cleaner;
+mod events;
 mod maint;
 mod managed;
 mod metrics;

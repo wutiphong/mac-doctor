@@ -1223,6 +1223,13 @@ impl App {
             ],
         };
         lines.extend(tab.iter().map(|s| s.to_string()));
+        if self.tab == T_DASH {
+            let live = crate::events::live_summary();
+            lines.push(format!(
+                "  Event-driven (no polling): {}. Sampled every --interval: CPU, memory, network, disk.",
+                if live.is_empty() { "none" } else { &live }
+            ));
+        }
         self.info("Help", lines);
     }
 

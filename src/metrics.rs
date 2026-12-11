@@ -369,8 +369,13 @@ impl Sampler {
                 m.disk_total = t;
                 m.disk_free = f;
             }
-            m.battery = read_battery();
-            m.thermal = read_thermal();
+            // with events running these arrive by themselves (events.rs)
+            if !crate::events::POWER_LIVE.load(Ordering::Relaxed) {
+                m.battery = read_battery();
+            }
+            if !crate::events::THERMAL_LIVE.load(Ordering::Relaxed) {
+                m.thermal = read_thermal();
+            }
         } else if m.samples.is_multiple_of(5)
             && let Some((t, f)) = disk_space(data_volume())
         {
@@ -457,14 +462,19 @@ impl Sampler {
 /// Start the background sampler. The shared copy is replaced after every sample.
 pub fn spawn(interval: Duration) -> Arc<Mutex<Metrics>> {
     let shared = Arc::new(Mutex::new(Metrics::default()));
+    crate::events::start(shared.clone());
     let out = shared.clone();
     std::thread::spawn(move || {
         let mut s = Sampler::new();
+        let ev = crate::events::STATE.lock().unwrap().clone();
+        crate::events::apply(&ev, &mut s.m);
         *out.lock().unwrap() = s.m.clone();
         std::thread::sleep(Duration::from_millis(250));
         loop {
             s.want_procs = WANT_PROCS.load(Ordering::Relaxed);
             s.sample();
+            let ev = crate::events::STATE.lock().unwrap().clone();
+            crate::events::apply(&ev, &mut s.m);
             *out.lock().unwrap() = s.m.clone();
             std::thread::sleep(interval);
         }

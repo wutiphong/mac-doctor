@@ -51,6 +51,10 @@ so a fake HOME never sends files to the real user's Trash.
   (pmset + ioreg), thermal, processes (other users' uid/rss/cpu/age filled from `ps`, cached 5 s).
   The process list (the costly part) is only sampled while Dashboard/Processes is shown
   (`WANT_PROCS`, set in `App::set_tab`).
+- `events.rs` - event-driven values, no polling: thermal (notify `com.apple.system.thermalpressurelevel`
+  + its state), power/battery (notify `com.apple.system.powersources*`, then re-read pmset/ioreg),
+  memory pressure (dispatch source). Stored in `events::STATE`, patched into the shared `Metrics`
+  at once and copied into every sample; a source that fails to register stays polled.
 - `startup.rs` - LaunchAgents (user/global) + LaunchDaemons; disabled state from
   `launchctl print-disabled`, running from `launchctl list` / `launchctl print system`.
   Toggle = `launchctl disable|enable` + `bootout|bootstrap` (reversible). Remove = own agents only.
