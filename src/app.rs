@@ -228,9 +228,19 @@ pub enum Action {
     Run {
         cmds: Vec<Cmd>,
         then: Then,
-        terminal: bool,
+        how: RunIn,
     },
     RemoveAgent(StartupItem),
+}
+
+/// Where approved commands run. sudo commands always go to the terminal, whatever this says.
+pub enum RunIn {
+    /// in the background; errors are flashed (quick launchctl / `open` calls)
+    Quiet,
+    /// in the app's output view, with this title
+    View(String),
+    /// TUI suspended, real terminal
+    Terminal,
 }
 
 pub enum Modal {
@@ -1149,14 +1159,18 @@ impl App {
                 if it.needs_sudo() {
                     lines.push("System daemon: runs with sudo in the terminal.".into());
                 }
-                let terminal = it.needs_sudo();
+                let how = if it.needs_sudo() {
+                    RunIn::Terminal
+                } else {
+                    RunIn::Quiet
+                };
                 self.confirm_typed(
                     format!("{} startup item?", verb),
                     lines,
                     Action::Run {
                         cmds,
                         then: Then::RescanStartup,
-                        terminal,
+                        how,
                     },
                     it.label.clone(),
                 );
@@ -1235,7 +1249,11 @@ impl App {
                         let action = Action::Run {
                             cmds,
                             then: Then::Recheck,
-                            terminal,
+                            how: if terminal {
+                                RunIn::Terminal
+                            } else {
+                                RunIn::Quiet
+                            },
                         };
                         if terminal {
                             self.confirm_typed(title, lines, action, c.name);
@@ -1269,22 +1287,30 @@ impl App {
                     ));
                     return;
                 }
+                let sudo = t.needs_sudo();
                 let mut lines = vec![
                     t.desc.to_string(),
                     String::new(),
-                    "Commands (run in the terminal):".into(),
+                    if sudo {
+                        "Commands (run in the terminal):".into()
+                    } else {
+                        "Commands (output shown here):".into()
+                    },
                 ];
                 lines.extend(t.cmds.iter().map(|c| format!("   $ {}", c.display())));
-                if t.needs_sudo() {
+                if sudo {
                     lines.push(String::new());
                     lines.push("sudo will ask for your password.".into());
                 }
-                let sudo = t.needs_sudo();
                 let title = format!("Run: {}?", t.name);
                 let action = Action::Run {
                     cmds: t.cmds,
                     then: Then::Recheck,
-                    terminal: true,
+                    how: if sudo {
+                        RunIn::Terminal
+                    } else {
+                        RunIn::View(t.name.to_string())
+                    },
                 };
                 if sudo {
                     self.confirm_typed(title, lines, action, t.name);
@@ -1347,7 +1373,7 @@ impl App {
                 "  [ ] or Left/Right  switch Health checks / Tasks",
                 "  Enter  apply the suggested fix / run the task (confirm first)",
                 "  r  re-run health checks",
-                "  Tasks run in the terminal so you can see the output; sudo asks for your password.",
+                "  Tasks show their output in the app; sudo tasks run in the terminal so sudo can ask for your password.",
             ],
         };
         lines.extend(tab.iter().map(|s| s.to_string()));
@@ -1489,13 +1515,11 @@ impl App {
                     }
                 }
             }
-            Action::Run {
-                cmds,
-                then,
-                terminal,
-            } => {
-                if terminal || cmds.iter().any(|c| c.sudo) {
+            Action::Run { cmds, then, how } => {
+                if matches!(how, RunIn::Terminal) || cmds.iter().any(|c| c.sudo) {
                     self.terminal_request = Some((cmds, then));
+                } else if let RunIn::View(title) = how {
+                    self.run_in_app(&title, cmds, then);
                 } else {
                     let mut errs = Vec::new();
                     for c in &cmds {

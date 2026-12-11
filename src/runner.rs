@@ -1,6 +1,7 @@
 //! Runs approved, non-sudo commands on a background thread and collects their output for the
 //! in-app "Run" view, so the TUI never has to be suspended for them. sudo commands (and ones
-//! that need a real tty) still go through `run_in_terminal`.
+//! that need a real tty) still go through `run_in_terminal`. Children run in their own session
+//! without a controlling terminal, so nothing can read the keyboard behind the TUI.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -181,15 +182,25 @@ fn run_all(job: &Job, cmds: &[Cmd]) {
 /// Ok(None) = success, Ok(Some(status)) = ran but failed, Err = could not start.
 fn run_one(job: &Job, c: &Cmd) -> Result<Option<String>, String> {
     let argv = c.full_argv().ok_or("not run: program not found")?;
-    let mut child = Command::new(&argv[0])
+    let mut cmd = Command::new(&argv[0]);
+    // New session, no controlling terminal: a tool that tries to prompt on /dev/tty (sudo
+    // inside `brew upgrade`, git credentials...) fails at once instead of hanging behind the
+    // TUI. Also its own process group, so Esc stops the command and everything it started.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .args(&argv[1..])
         // run from HOME, not wherever mac-doctor was started (see run_in_terminal)
         .current_dir(&crate::safety::ctx().home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // own process group: Esc can stop the command and everything it started
-        .process_group(0)
         .spawn()
         .map_err(|e| format!("could not run: {}", e))?;
     {
@@ -369,6 +380,14 @@ mod tests {
         assert!(l.contains(&(Kind::Bad, "(exit status 3)".into())));
         let st = job.lock();
         assert_eq!((st.failed, st.cancelled, st.total), (1, false, 2));
+    }
+
+    #[test]
+    fn no_controlling_tty() {
+        // a prompt on /dev/tty must fail, not hang behind the TUI
+        let job = spawn(vec![Cmd::sh("tty", "exec 3</dev/tty", false)]);
+        wait(&job);
+        assert_eq!(job.lock().failed, 1);
     }
 
     #[test]
