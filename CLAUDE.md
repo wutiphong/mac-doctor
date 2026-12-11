@@ -78,6 +78,12 @@ so a fake HOME never sends files to the real user's Trash.
   Orphans: id-named entries no installed app / embedded bundle / pluginkit extension / launchd
   label owns; Apple ids skipped; all REVIEW. Shown as a titled Browse level (`BrowseLevel.title`);
   a plan containing an `.app` needs the app name typed.
+- `btm.rs` - Startup > Login items: `sfltool dumpbtm` (no sudo on macOS 27), current UID's
+  section only, types that run (login item, agent, legacy agent, background tasks...). Read-only:
+  no supported command toggles them; `o` opens System Settings > Login Items.
+- `ext.rs` - Startup > Extensions: `pluginkit -mAvvv` (macOS's own hidden unless `a`) and
+  `systemextensionsctl list` (read-only). Space = `pluginkit -e ignore|use -i <id>` after confirm;
+  Apple, managed and system extensions refused.
 - `maint.rs` - health checks (parallel, each with an optional `Fix`) and maintenance `tasks()`;
   `--report` printer.
 

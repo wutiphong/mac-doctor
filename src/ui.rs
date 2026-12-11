@@ -160,8 +160,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             T_PROC => {
                 " c/m/p/n sort  / filter  u mine  x quit proc  K force kill  o reveal  ? help"
             }
+            T_START if app.sv.sub == S_LOGIN => {
+                " [ ] view  Enter details  o System Settings > Login Items  r rescan  ? help"
+            }
+            T_START if app.sv.sub == S_EXT => {
+                " [ ] view  Enter details  Space turn off/on  a macOS's own  o reveal  r rescan  ? help"
+            }
             T_START => {
-                " Enter details  Space disable/enable  d remove (own agents)  f filter  o reveal  r rescan  ? help"
+                " [ ] view  Enter details  Space disable/enable  d remove (own agents)  f filter  o reveal  r rescan  ? help"
             }
             _ => " [ ] Health/Tasks  Enter fix/run  r recheck  ? help",
         };
@@ -1203,7 +1209,245 @@ fn draw_proc(f: &mut Frame, app: &mut App, m: &Metrics, area: Rect) {
 
 // ------------------------------------------------------------------ startup
 
+/// `Launch agents  Login items  Extensions` tabs, then the view's own summary.
+fn start_bar(app: &App, mut tail: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, s) in START_SUBS.iter().enumerate() {
+        let st = if i == app.sv.sub {
+            theme::tab_active()
+        } else {
+            theme::tab_idle()
+        };
+        spans.push(Span::styled(format!(" {} ", s), st));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw("  "));
+    spans.append(&mut tail);
+    if app.sv.loading.load(std::sync::atomic::Ordering::Relaxed) {
+        spans.push(Span::styled(
+            "   scanning...",
+            Style::new().fg(theme::p().accent),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn on_off_style(on: bool) -> Style {
+    if on {
+        Style::new().fg(theme::p().ok)
+    } else {
+        Style::new().fg(theme::p().muted)
+    }
+}
+
+fn draw_login(f: &mut Frame, app: &mut App, area: Rect) {
+    let [bar_a, list_a, det_a] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(area);
+    let err = app.sv.login.lock().unwrap().clone().err();
+    let vis = app.login_visible();
+    let on = vis.iter().filter(|i| i.enabled).count();
+    f.render_widget(
+        start_bar(
+            app,
+            vec![Span::raw(format!(
+                "{} login items / background tasks, {} on",
+                vis.len(),
+                on
+            ))],
+        ),
+        bar_a,
+    );
+    let keys: Vec<String> = vis.iter().map(|i| i.identifier.clone()).collect();
+    let cur = app.sv.pos_l.sync(&keys);
+    app.page = list_a.height.saturating_sub(3) as usize;
+    let rows: Vec<Row> = vis
+        .iter()
+        .map(|it| {
+            let mut name = vec![Span::raw(it.name.clone())];
+            if it.managed {
+                name.push(Span::styled(
+                    "  MANAGED",
+                    Style::new().fg(theme::p().accent2).bold(),
+                ));
+            }
+            Row::new(vec![
+                Line::from(Span::styled(it.status(), on_off_style(it.enabled))),
+                Line::from(it.kind.clone()),
+                Line::from(name),
+                Line::from(it.from().to_string()),
+                Line::from(Span::styled(
+                    it.path().to_string(),
+                    Style::new().fg(theme::p().muted),
+                )),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(8),
+            Constraint::Length(17),
+            Constraint::Percentage(28),
+            Constraint::Length(22),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(Row::new(vec!["STATUS", "TYPE", "NAME", "FROM", "RUNS"]).style(theme::header()))
+    .block(panel())
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
+    f.render_stateful_widget(table, list_a, &mut app.sv.pos_l.state);
+    let det = match (cur, err) {
+        (_, Some(e)) => vec![
+            Line::from(Span::styled(e, Style::new().fg(theme::p().warn))),
+            Line::from(
+                "Login items are still in System Settings > General > Login Items (press o).",
+            ),
+        ],
+        (Some(i), None) => {
+            let it = &vis[i];
+            vec![
+                Line::from(Span::styled(
+                    format!("Identifier: {}", it.identifier),
+                    Style::new().fg(theme::p().muted),
+                )),
+                Line::from(format!(
+                    "Developer: {}",
+                    if it.developer.is_empty() {
+                        "?"
+                    } else {
+                        &it.developer
+                    }
+                )),
+                Line::from(if it.managed {
+                    "Company-managed security software - leave it alone."
+                } else if it.legacy() {
+                    "Legacy launchd agent: toggle it in the Launch agents view ([) or System Settings (o)."
+                } else {
+                    "Turn it off in System Settings > General > Login Items (press o)."
+                }),
+            ]
+        }
+        (None, None) => vec![Line::from(
+            if app.sv.loading.load(std::sync::atomic::Ordering::Relaxed) {
+                "Reading Background Task Management..."
+            } else {
+                ""
+            },
+        )],
+    };
+    f.render_widget(Paragraph::new(det), det_a);
+}
+
+fn draw_ext(f: &mut Frame, app: &mut App, area: Rect) {
+    let [bar_a, list_a, det_a] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(area);
+    let vis = app.ext_visible();
+    let off = vis.iter().filter(|i| !i.enabled()).count();
+    f.render_widget(
+        start_bar(
+            app,
+            vec![Span::raw(format!(
+                "{} extensions, {} off{}",
+                vis.len(),
+                off,
+                if app.sv.show_apple {
+                    "   (incl. macOS)"
+                } else {
+                    "   (a: show macOS's own)"
+                }
+            ))],
+        ),
+        bar_a,
+    );
+    let keys: Vec<String> = vis
+        .iter()
+        .map(|i| format!("{}{}", if i.system { "sys:" } else { "" }, i.id))
+        .collect();
+    let cur = app.sv.pos_x.sync(&keys);
+    app.page = list_a.height.saturating_sub(3) as usize;
+    let rows: Vec<Row> = vis
+        .iter()
+        .map(|it| {
+            let mut name = vec![Span::raw(it.name.clone())];
+            if it.managed {
+                name.push(Span::styled(
+                    "  MANAGED",
+                    Style::new().fg(theme::p().accent2).bold(),
+                ));
+            }
+            Row::new(vec![
+                Line::from(Span::styled(it.status(), on_off_style(it.enabled()))),
+                Line::from(it.kind()),
+                Line::from(name),
+                Line::from(it.parent.clone()),
+                Line::from(Span::styled(
+                    it.id.clone(),
+                    Style::new().fg(theme::p().muted),
+                )),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(13),
+            Constraint::Percentage(28),
+            Constraint::Length(20),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(Row::new(vec!["STATUS", "KIND", "NAME", "APP", "IDENTIFIER"]).style(theme::header()))
+    .block(panel())
+    .row_highlight_style(highlight())
+    .highlight_symbol(theme::sel_symbol());
+    f.render_stateful_widget(table, list_a, &mut app.sv.pos_x.state);
+    let det = cur
+        .map(|i| {
+            let it = &vis[i];
+            vec![
+                Line::from(Span::styled(
+                    format!("Path: {}", if it.path.is_empty() { "?" } else { &it.path }),
+                    Style::new().fg(theme::p().muted),
+                )),
+                Line::from(format!(
+                    "Extension point: {}",
+                    if it.sdk.is_empty() { "?" } else { &it.sdk }
+                )),
+                Line::from(
+                    it.refusal().unwrap_or(
+                        "Space turns it off for you (reversible); the app keeps working.",
+                    ),
+                ),
+            ]
+        })
+        .unwrap_or_else(|| {
+            vec![Line::from(
+                if app.sv.loading.load(std::sync::atomic::Ordering::Relaxed) {
+                    "Reading extensions..."
+                } else {
+                    "No third-party extensions (a: show macOS's own)."
+                },
+            )]
+        });
+    f.render_widget(Paragraph::new(det), det_a);
+}
+
 fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
+    match app.sv.sub {
+        S_LOGIN => return draw_login(f, app, area),
+        S_EXT => return draw_ext(f, app, area),
+        _ => {}
+    }
     let [bar_a, list_a, det_a] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -1215,15 +1459,14 @@ fn draw_start(f: &mut Frame, app: &mut App, area: Rect) {
     let all = app.sv.items.lock().unwrap().clone();
     let orphans = all.iter().filter(|i| i.orphaned()).count();
     f.render_widget(
-        Line::from(vec![
-            Span::raw(format!(" {} launch agents/daemons   filter: ", all.len())),
-            Span::styled(START_FILTERS[app.sv.filter], theme::header()),
-            Span::raw(format!("   orphaned: {}", orphans)),
-            Span::styled(
-                if loading { "   scanning..." } else { "" },
-                Style::new().fg(theme::p().accent),
-            ),
-        ]),
+        start_bar(
+            app,
+            vec![
+                Span::raw(format!("{} agents/daemons   filter: ", all.len())),
+                Span::styled(START_FILTERS[app.sv.filter], theme::header()),
+                Span::raw(format!("   orphaned: {}", orphans)),
+            ],
+        ),
         bar_a,
     );
     let keys: Vec<String> = vis.iter().map(|i| i.plist.clone()).collect();
