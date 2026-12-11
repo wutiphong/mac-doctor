@@ -42,13 +42,16 @@ class MacDoctor < Formula
 
   depends_on :macos
 
-  on_arm do
-    url "$(url aarch64-apple-darwin)"
-    sha256 "$(sha aarch64-apple-darwin)"
-  end
-  on_intel do
-    url "$(url x86_64-apple-darwin)"
-    sha256 "$(sha x86_64-apple-darwin)"
+  # brew audit allows url / sha256 under on_arm / on_intel only inside on_macos
+  on_macos do
+    on_arm do
+      url "$(url aarch64-apple-darwin)"
+      sha256 "$(sha aarch64-apple-darwin)"
+    end
+    on_intel do
+      url "$(url x86_64-apple-darwin)"
+      sha256 "$(sha x86_64-apple-darwin)"
+    end
   end
 
   def install

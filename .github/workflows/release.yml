@@ -74,13 +74,13 @@ jobs:
   # known vulnerability, a yanked crate, a license outside deny.toml, a crate
   # from outside crates.io, or a mistake in a workflow.
   security:
-    uses: ./.github/workflows/security.yml
+    uses: $/.github/workflows/security.yml
 
   # CodeQL on the tagged commit (codeql.yml), then no open code scanning
   # alert for it: an alert that is a false positive has to be dismissed, with
   # a reason, in the repository's Security tab first.
   codeql:
-    uses: ./.github/workflows/codeql.yml
+    uses: $/.github/workflows/codeql.yml
     permissions:
       contents: read
       security-events: write
